@@ -1,0 +1,17 @@
+name: Build libseedfinder.so
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download Dobby & Compile
+        run: |
+          wget -q https://github.com
+          tar -xzf dobby-android-arm64-v8a.tar.gz
+          $ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++ \
+            -shared -fPIC -O3 seedfinder.cpp -I. libdobby.a -llog -o libseedfinder.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libseedfinder
+          path: libseedfinder.so
