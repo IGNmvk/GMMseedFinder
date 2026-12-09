@@ -1,7 +1,8 @@
 #include <jni.h>
 #include <android/log.h>
-#include <dlfcn.h>
+#include <sys/mman.h>
 #include <unistd.h>
+#include <pthread.h>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
@@ -9,13 +10,12 @@
 #include <vector>
 #include <unordered_map>
 #include <algorithm>
-#include "dobby.h"
 
 #define LOG_TAG "GMM_SeedFinder"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 
 constexpr int START_SEED = 0;
-constexpr int END_SEED   = 1000000; // 1 million seeds (~1-3 seconds)
+constexpr int END_SEED   = 1000000;
 constexpr int MIN_SCORE_TO_SAVE = 4;
 
 struct Il2CppString {
@@ -38,36 +38,66 @@ template <typename T>
 struct Il2CppList {
     void* klass;
     void* monitor;
-    Il2CppArray<T>* items; // +0x10
-    int32_t size;          // +0x18
-    int32_t version;       // +0x1C
+    Il2CppArray<T>* items;
+    int32_t size;
+    int32_t version;
 };
 
-// Placement (TypeDefIndex: 2038) -> 24 bytes
 struct Placement {
-    Il2CppString* ItemId; // +0x00
-    int32_t Copy;         // +0x08
-    int32_t _pad;         // +0x0C
-    Il2CppString* SpotId; // +0x10
+    Il2CppString* ItemId;
+    int32_t Copy;
+    int32_t _pad;
+    Il2CppString* SpotId;
 };
 
-// bjm (TypeDefIndex: 2039)
 struct bjm {
-    void* klass;                // +0x00
-    void* monitor;              // +0x08
-    int32_t zmt;                // +0x10
-    bool zmu;                   // +0x14
-    int32_t zmv;                // +0x18
-    int32_t _pad;               // +0x1C
-    Il2CppList<Placement>* zmw; // +0x20
-    Il2CppString* zmx;          // +0x28
+    void* klass;
+    void* monitor;
+    int32_t zmt;
+    bool zmu;
+    int32_t zmv;
+    int32_t _pad;
+    Il2CppList<Placement>* zmw;
+    Il2CppString* zmx;
 };
 
-// GenerationSettings (TypeDefIndex: 2035) -> 8 bytes, passed in X2 on ARM64
 struct GenerationSettings {
-    bool Extras;        // +0x00
-    int32_t Difficulty; // +0x04
+    bool Extras;
+    int32_t Difficulty;
 };
+
+struct Arm64Hook {
+    uint8_t* target;
+    uint8_t origBytes[16];
+    void* hookFn;
+
+    void Install(void* targetAddr, void* replacementFn) {
+        target = reinterpret_cast<uint8_t*>(targetAddr);
+        hookFn = replacementFn;
+        memcpy(origBytes, target, 16);
+        PatchJump();
+    }
+
+    void PatchJump() {
+        uintptr_t page = reinterpret_cast<uintptr_t>(target) & ~0xFFFULL;
+        mprotect(reinterpret_cast<void*>(page), 0x2000, PROT_READ | PROT_WRITE | PROT_EXEC);
+        uint32_t* code = reinterpret_cast<uint32_t*>(target);
+        code[0] = 0x58000050; // LDR X16, #8
+        code[1] = 0xD61F0200; // BR X16
+        *reinterpret_cast<uint64_t*>(&code[2]) = reinterpret_cast<uint64_t>(hookFn);
+        __builtin___clear_cache(reinterpret_cast<char*>(target), reinterpret_cast<char*>(target + 16));
+    }
+
+    void RestoreOrig() {
+        uintptr_t page = reinterpret_cast<uintptr_t>(target) & ~0xFFFULL;
+        mprotect(reinterpret_cast<void*>(page), 0x2000, PROT_READ | PROT_WRITE | PROT_EXEC);
+        memcpy(target, origBytes, 16);
+        __builtin___clear_cache(reinterpret_cast<char*>(target), reinterpret_cast<char*>(target + 16));
+    }
+};
+
+Arm64Hook g_oizHook;
+using oiz_t = bool (*)(void* instance, int32_t seed, GenerationSettings settings, const void* method);
 
 std::string GetPackageName() {
     FILE* f = fopen("/proc/self/cmdline", "r");
@@ -135,19 +165,18 @@ std::string GetZoneBucket(const std::string& spot) {
     return "OTHER_" + spot.substr(0, std::min<size_t>(6, spot.size()));
 }
 
-// Exact ARM64 IL2CPP signature: X0=instance, X1=seed, X2=settings, X3=MethodInfo*
-using oiz_t = bool (*)(void* instance, int32_t seed, GenerationSettings settings, const void* method);
-oiz_t orig_oiz = nullptr;
 bool g_alreadyScanned = false;
 
 bool hook_oiz(void* instance, int32_t seed, GenerationSettings settings, const void* method) {
+    g_oizHook.RestoreOrig();
+    oiz_t real_oiz = reinterpret_cast<oiz_t>(g_oizHook.target);
+
     if (!g_alreadyScanned && instance != nullptr) {
         g_alreadyScanned = true;
         std::string baseDir = "/sdcard/Android/data/" + GetPackageName() + "/files";
         LOGI("Intercepted bjt::oiz! Saving logs to %s", baseDir.c_str());
 
-        // 1. Dump reference seed 773021642
-        if (orig_oiz(instance, 773021642, settings, method)) {
+        if (real_oiz(instance, 773021642, settings, method)) {
             bjm* res = *reinterpret_cast<bjm**>(reinterpret_cast<uintptr_t>(instance) + 0x68);
             if (res && res->zmw && res->zmw->items) {
                 FILE* refFile = fopen((baseDir + "/gmm_spots_dump.txt").c_str(), "w");
@@ -163,13 +192,12 @@ bool hook_oiz(void* instance, int32_t seed, GenerationSettings settings, const v
             }
         }
 
-        // 2. Scan seeds
         FILE* outFile = fopen((baseDir + "/gmm_best_seeds.txt").c_str(), "w");
         if (outFile) {
             fprintf(outFile, "Difficulty: %d | Extras: %d\n\n", settings.Difficulty, settings.Extras);
 
             for (int s = START_SEED; s <= END_SEED; ++s) {
-                if (!orig_oiz(instance, s, settings, method)) continue;
+                if (!real_oiz(instance, s, settings, method)) continue;
 
                 bjm* res = *reinterpret_cast<bjm**>(reinterpret_cast<uintptr_t>(instance) + 0x68);
                 if (!res || !res->zmw || !res->zmw->items) continue;
@@ -209,7 +237,9 @@ bool hook_oiz(void* instance, int32_t seed, GenerationSettings settings, const v
         }
     }
 
-    return orig_oiz(instance, seed, settings, method);
+    bool result = real_oiz(instance, seed, settings, method);
+    g_oizHook.PatchJump();
+    return result;
 }
 
 void* InitThread(void*) {
@@ -230,7 +260,7 @@ void* InitThread(void*) {
     }
 
     void* targetAddr = reinterpret_cast<void*>(il2cppBase + 0x2976544);
-    DobbyHook(targetAddr, (void*)hook_oiz, (void**)&orig_oiz);
+    g_oizHook.Install(targetAddr, reinterpret_cast<void*>(hook_oiz));
     return nullptr;
 }
 
