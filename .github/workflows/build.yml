@@ -6,21 +6,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build Dobby & Compile libseedfinder.so
+      - name: Compile libseedfinder.so
         run: |
-          git clone --depth 1 https://github.com
-          cmake -B Dobby/build -S Dobby \
-            -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake \
-            -DANDROID_ABI=arm64-v8a \
-            -DANDROID_PLATFORM=android-24 \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DDOBBY_GENERATE_SHARED=OFF
-          cmake --build Dobby/build -j$(nproc)
-
           $ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++ \
-            -shared -fPIC -O3 seedfinder.cpp \
-            -IDobby/include Dobby/build/libdobby.a \
-            -llog -o libseedfinder.so
+            -shared -fPIC -O3 seedfinder.cpp -llog -o libseedfinder.so
 
       - uses: actions/upload-artifact@v4
         with:
