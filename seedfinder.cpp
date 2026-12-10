@@ -19,6 +19,9 @@
 #include <cstdio>
 #include <cstdarg>
 #include <string>
+#include <vector>
+#include <algorithm>
+#include <cmath>
 
 static const char* LOG_PATH = "/sdcard/Download/seedfinder_diag.txt";
 static const char* LOG_PATH2 = "/data/local/tmp/seedfinder_diag.txt";
@@ -205,6 +208,12 @@ static std::string ObjName(void* o) {
     Il2cppStr(str, buf, sizeof buf);
     return buf;
 }
+static std::string PathOfTr(void* tr, void* (*get_parent)(void*, const void*)) {
+    std::string path = ObjName(tr);
+    void* par = get_parent(tr, nullptr);
+    for (int d = 0; par && d < 8; ++d) { path = ObjName(par) + "/" + path; par = get_parent(par, nullptr); }
+    return path;
+}
 static void DumpSpotMap() {
     void* bjt = g_bjtThis.load();
     if (!bjt || !g_bias) { WriteLog("SPOTMAP: no bjt instance captured"); return; }
@@ -214,8 +223,12 @@ static void DumpSpotMap() {
     fn_pos get_position  = (fn_pos)(g_bias + 0x520C7EC);       // Transform::get_position
     fn_tr  get_parent    = (fn_tr)(g_bias + 0x520C714);        // Transform::get_parent
     int n; auto pts = ListItems(*(void* const*)((const uint8_t*)bjt + 0x28), n);   // bjt.spawnPoints (List<bju>)
+    typedef void* (*fn_os)(V3, float, int, int, const void*);
+    fn_os overlap = (fn_os)(g_bias + 0x527FFEC);               // Physics.OverlapSphere(pos, radius, layerMask, queryTriggers)
     FILE* f = fopen("/sdcard/Download/gmm_spots_map.txt", "w");
     if (!f) { WriteLog("SPOTMAP: cannot open output"); return; }
+    FILE* nf = fopen("/sdcard/Download/gmm_spots_near.txt", "w");
+    if (nf) fprintf(nf, "# for each spot: the 10 closest colliders within 1.2m: distance | object name | full scene path\n");
     fprintf(f, "# id | hierarchy path | x,y,z (world) | maxSize startsClosed puzzleReward extrasOnly\n");
     int ok = 0;
     for (int i = 0; i < n; ++i) {
@@ -230,9 +243,29 @@ static void DumpSpotMap() {
             fprintf(f, "%s | %s | %.2f,%.2f,%.2f | %d %d %d %d\n", id, path.c_str(), pos.x, pos.y, pos.z,
                     *(const int32_t*)(o + 0x40), o[0x6A], o[0x68], o[0x69]);
             ++ok;
+            if (nf) {
+                fprintf(nf, "%s @ %.2f,%.2f,%.2f\n", id, pos.x, pos.y, pos.z);
+                void* arr = overlap(pos, 1.2f, -1, 0, nullptr);
+                if (arr) {
+                    uint64_t len = *(const uint64_t*)((const uint8_t*)arr + 0x18);
+                    if (len > 200) len = 200;
+                    std::vector<std::pair<float, std::string>> es;
+                    for (uint64_t k = 0; k < len; ++k) {
+                        void* col = *(void* const*)((const uint8_t*)arr + 0x20 + k * 8);
+                        if (!col) continue;
+                        void* ctr = get_transform(col, nullptr);
+                        V3 cp = get_position(ctr, nullptr);
+                        float dd = sqrtf((cp.x - pos.x) * (cp.x - pos.x) + (cp.y - pos.y) * (cp.y - pos.y) + (cp.z - pos.z) * (cp.z - pos.z));
+                        es.push_back({dd, ObjName(col) + " | " + PathOfTr(ctr, get_parent)});
+                    }
+                    std::sort(es.begin(), es.end(), [](const std::pair<float, std::string>& a, const std::pair<float, std::string>& b) { return a.first < b.first; });
+                    for (size_t k = 0; k < es.size() && k < 10; ++k) fprintf(nf, "   %.2f | %s\n", es[k].first, es[k].second.c_str());
+                }
+            }
         } catch (...) { fprintf(f, "# spot %d: exception while reading\n", i); }
     }
     fclose(f);
+    if (nf) fclose(nf);
     WriteLog("SPOTMAP: wrote %d of %d spawn points to /sdcard/Download/gmm_spots_map.txt", ok, n);
 }
 
