@@ -1,6 +1,7 @@
 #include <jni.h>
 #include <android/log.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <cstdint>
@@ -69,30 +70,26 @@ struct GenerationSettings {
 struct Arm64Hook {
     uint8_t* target;
     uint8_t origBytes[16];
-    void* hookFn;
 
     void Install(void* targetAddr, void* replacementFn) {
         target = reinterpret_cast<uint8_t*>(targetAddr);
-        hookFn = replacementFn;
         memcpy(origBytes, target, 16);
-        PatchJump();
-    }
-
-    void PatchJump() {
         uintptr_t page = reinterpret_cast<uintptr_t>(target) & ~0xFFFULL;
-        mprotect(reinterpret_cast<void*>(page), 0x2000, PROT_READ | PROT_WRITE | PROT_EXEC);
-        uint32_t* code = reinterpret_cast<uint32_t*>(target);
-        code[0] = 0x58000050; // LDR X16, #8
-        code[1] = 0xD61F0200; // BR X16
-        *reinterpret_cast<uint64_t*>(&code[2]) = reinterpret_cast<uint64_t>(hookFn);
-        __builtin___clear_cache(reinterpret_cast<char*>(target), reinterpret_cast<char*>(target + 16));
+        if (mprotect(reinterpret_cast<void*>(page), 0x2000, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
+            uint32_t* code = reinterpret_cast<uint32_t*>(target);
+            code[0] = 0x58000050; // LDR X16, #8
+            code[1] = 0xD61F0200; // BR X16
+            *reinterpret_cast<uint64_t*>(&code[2]) = reinterpret_cast<uint64_t>(replacementFn);
+            __builtin___clear_cache(reinterpret_cast<char*>(target), reinterpret_cast<char*>(target + 16));
+        }
     }
 
     void RestoreOrig() {
         uintptr_t page = reinterpret_cast<uintptr_t>(target) & ~0xFFFULL;
-        mprotect(reinterpret_cast<void*>(page), 0x2000, PROT_READ | PROT_WRITE | PROT_EXEC);
-        memcpy(target, origBytes, 16);
-        __builtin___clear_cache(reinterpret_cast<char*>(target), reinterpret_cast<char*>(target + 16));
+        if (mprotect(reinterpret_cast<void*>(page), 0x2000, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
+            memcpy(target, origBytes, 16);
+            __builtin___clear_cache(reinterpret_cast<char*>(target), reinterpret_cast<char*>(target + 16));
+        }
     }
 };
 
@@ -165,20 +162,19 @@ std::string GetZoneBucket(const std::string& spot) {
     return "OTHER_" + spot.substr(0, std::min<size_t>(6, spot.size()));
 }
 
-bool g_alreadyScanned = false;
-
 bool hook_oiz(void* instance, int32_t seed, GenerationSettings settings, const void* method) {
+    // Permanently restore original bytes on first trigger so the game runs untouched afterward
     g_oizHook.RestoreOrig();
     oiz_t real_oiz = reinterpret_cast<oiz_t>(g_oizHook.target);
 
-    if (!g_alreadyScanned && instance != nullptr) {
-        g_alreadyScanned = true;
+    if (instance != nullptr) {
         std::string baseDir = "/sdcard/Android/data/" + GetPackageName() + "/files";
+        mkdir(baseDir.c_str(), 0777);
         LOGI("Intercepted bjt::oiz! Saving logs to %s", baseDir.c_str());
 
         if (real_oiz(instance, 773021642, settings, method)) {
             bjm* res = *reinterpret_cast<bjm**>(reinterpret_cast<uintptr_t>(instance) + 0x68);
-            if (res && res->zmw && res->zmw->items) {
+            if (res && res->zmw && res->zmw->items && res->zmw->size > 0) {
                 FILE* refFile = fopen((baseDir + "/gmm_spots_dump.txt").c_str(), "w");
                 if (refFile) {
                     fprintf(refFile, "=== Reference Seed 773021642 ===\n");
@@ -200,7 +196,7 @@ bool hook_oiz(void* instance, int32_t seed, GenerationSettings settings, const v
                 if (!real_oiz(instance, s, settings, method)) continue;
 
                 bjm* res = *reinterpret_cast<bjm**>(reinterpret_cast<uintptr_t>(instance) + 0x68);
-                if (!res || !res->zmw || !res->zmw->items) continue;
+                if (!res || !res->zmw || !res->zmw->items || res->zmw->size <= 0) continue;
 
                 std::unordered_map<std::string, int> doorZones, sewerZones, carZones;
                 std::vector<std::string> summary;
@@ -237,9 +233,7 @@ bool hook_oiz(void* instance, int32_t seed, GenerationSettings settings, const v
         }
     }
 
-    bool result = real_oiz(instance, seed, settings, method);
-    g_oizHook.PatchJump();
-    return result;
+    return real_oiz(instance, seed, settings, method);
 }
 
 void* InitThread(void*) {
