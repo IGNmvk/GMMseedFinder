@@ -1,17 +1,39 @@
-name: Build libseedfinder.so
-on: [push, workflow_dispatch]
+
+name: Build SeedFinder
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Android NDK
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
 
       - name: Compile libseedfinder.so
         run: |
           $ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++ \
-            -shared -fPIC -O3 seedfinder.cpp -llog -o libseedfinder.so
+            -std=c++17 \
+            -shared \
+            -fPIC \
+            -O3 \
+            -static-libstdc++ \
+            seedfinder.cpp \
+            -llog \
+            -o libseedfinder.so
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload compiled library
+        uses: actions/upload-artifact@v4
         with:
-          name: libseedfinder
+          name: seedfinder
           path: libseedfinder.so
