@@ -18,6 +18,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdarg>
+#include <string>
 
 static const char* LOG_PATH = "/sdcard/Download/seedfinder_diag.txt";
 static const char* LOG_PATH2 = "/data/local/tmp/seedfinder_diag.txt";
@@ -117,6 +118,133 @@ using fn6 = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint6
 static void ApplyPatch(Hook& h)   { memcpy(h.target, h.patch, 16); __builtin___clear_cache((char*)h.target, (char*)h.target + 16); }
 static void RestoreOrig(Hook& h)  { memcpy(h.target, h.orig, 16);  __builtin___clear_cache((char*)h.target, (char*)h.target + 16); }
 
+
+// ---- scanner: runs on the game thread inside the first bjq::oof hit ----
+// Config file /sdcard/Download/gmm_scan.cfg : "start count budget_seconds"
+//   start = -1 resumes from gmm_scan_progress.txt. Default if missing: 0 100 30
+// Output: /sdcard/Download/gmm_seed_locations.txt  (one line per seed: seed;Item=Spot|Item=Spot|...)
+static std::atomic<bool> g_scanDone{false};
+
+static int Serialize(const void* bjm, std::string& out, bool skipFixed = false) {
+    out.clear();
+    if (!bjm) return -1;
+    const uint8_t* list = *(const uint8_t* const*)((const uint8_t*)bjm + 0x20);
+    if (!list) return -1;
+    const uint8_t* items = *(const uint8_t* const*)(list + 0x10);
+    int32_t size = *(const int32_t*)(list + 0x18);
+    if (!items || size < 0 || size > 5000) return -1;
+    char a[96], c[96];
+    for (int i = 0; i < size; ++i) {
+        const uint8_t* p = items + 0x20 + i * 24;
+        Il2cppStr(*(void* const*)p, a, sizeof a);
+        Il2cppStr(*(void* const*)(p + 0x10), c, sizeof c);
+        if (skipFixed && strncmp(c, "~fixed:", 7) == 0) continue;
+        if (!out.empty()) out += '|';
+        out += a; out += '='; out += c;
+    }
+    return size;
+}
+
+// List<T> or T[] -> pointer to element slots + count (List has a non-null array ptr at +0x10; a plain array has null bounds there)
+static const uint8_t* const* ListItems(const void* o, int& n) {
+    n = 0;
+    if (!o) return nullptr;
+    const uint8_t* b = (const uint8_t*)o;
+    const uint8_t* first = *(const uint8_t* const*)(b + 0x10);
+    if (first) { n = *(const int32_t*)(b + 0x18); if (n < 0 || n > 5000) { n = 0; return nullptr; } return (const uint8_t* const*)(first + 0x20); }
+    uint64_t len = *(const uint64_t*)(b + 0x18);
+    if (len > 5000) return nullptr;
+    n = (int)len;
+    return (const uint8_t* const*)(b + 0x20);
+}
+static void JoinStrs(const void* list, std::string& out) {
+    int n; auto it = ListItems(list, n); char t[96];
+    out += '[';
+    for (int i = 0; i < n; ++i) { Il2cppStr(it[i], t, sizeof t); if (i) out += ','; out += t; }
+    out += ']';
+}
+
+// Dump the item (bjk) and spot (bjl) definition lists the game passes in, so spot rules/tags can be read offline.
+static void DumpDefs(uint64_t c, uint64_t d) {
+    FILE* f = fopen("/sdcard/Download/gmm_defs_dump.txt", "w");
+    if (!f) { WriteLog("DEFS: cannot open dump file"); return; }
+    int n; char t[96], u[96]; std::string a, b, e;
+    auto items = ListItems((void*)c, n);
+    fprintf(f, "# ITEMS (bjk) count=%d : id zmg zmh zmi zmj zmk zml\n", n);
+    for (int i = 0; i < n; ++i) {
+        const uint8_t* o = items[i]; if (!o) continue;
+        Il2cppStr(*(void* const*)(o + 0x10), t, sizeof t);
+        Il2cppStr(*(void* const*)(o + 0x30), u, sizeof u);
+        fprintf(f, "%s zmg=%d zmh=%d zmi=%d zmj=%d zmk=%d zml=%s\n", t, *(const int32_t*)(o + 0x18), o[0x1C], *(const int32_t*)(o + 0x20), *(const int32_t*)(o + 0x24), o[0x28], u);
+    }
+    auto spots = ListItems((void*)d, n);
+    fprintf(f, "# SPOTS (bjl) count=%d : id zmn zmp zmq zmr zms   (zmo HashSet not decoded)\n", n);
+    for (int i = 0; i < n; ++i) {
+        const uint8_t* o = spots[i]; if (!o) continue;
+        Il2cppStr(*(void* const*)(o + 0x10), t, sizeof t);
+        a.clear(); JoinStrs(*(void* const*)(o + 0x28), a);
+        b.clear(); { int m; auto g = ListItems(*(void* const*)(o + 0x30), m); b += '['; for (int k = 0; k < m; ++k) { JoinStrs(g[k], b); } b += ']'; }
+        e.clear(); JoinStrs(*(void* const*)(o + 0x40), e);
+        fprintf(f, "%s zmn=%d zmp=%s zmq=%s zmr=%d zms=%s\n", t, o[0x18], a.c_str(), b.c_str(), o[0x38], e.c_str());
+    }
+    fclose(f);
+    WriteLog("DEFS dumped to /sdcard/Download/gmm_defs_dump.txt");
+}
+
+static void RunScan(Hook& h, uint64_t settings, uint64_t c, uint64_t d, uint64_t e, uint64_t method, uint64_t gameResult) {
+    fn6 fn = (fn6)h.target;   // patch is currently removed, so this is the real function
+    long start = 0, count = 50, budget = 30;
+    if (FILE* f = fopen("/sdcard/Download/gmm_scan.cfg", "r")) { fscanf(f, "%ld %ld %ld", &start, &count, &budget); fclose(f); }
+    if (start < 0) {
+        start = 0;
+        if (FILE* f = fopen("/sdcard/Download/gmm_scan_progress.txt", "r")) { fscanf(f, "%ld", &start); fclose(f); }
+    }
+    WriteLog("SCAN begin start=%ld count=%ld budget=%lds settings=0x%llx", start, count, budget, (unsigned long long)settings);
+    DumpDefs(c, d);
+
+    // self-check: re-run the game's own seed and compare with what the game got
+    int32_t gameSeed = gameResult ? *(const int32_t*)((const uint8_t*)gameResult + 0x10) : 0;
+    std::string ref, again1, again2;
+    Serialize((void*)gameResult, ref);
+    uint64_t r1 = fn((uint64_t)(uint32_t)gameSeed, settings, c, d, e, method);
+    uint64_t r2 = fn((uint64_t)(uint32_t)gameSeed, settings, c, d, e, method);
+    Serialize((void*)r1, again1); Serialize((void*)r2, again2);
+    WriteLog("SELFCHECK seed=%d same_as_game=%d deterministic=%d len=%zu", gameSeed, (int)(ref == again1), (int)(again1 == again2), ref.size());
+    if (ref != again1) { WriteLog("SCAN aborted: re-running the game's seed does not reproduce its result"); return; }
+
+    const long CHUNK = 50000;
+    FILE* out = nullptr; long curChunk = -1;
+    double t0 = NowSec();
+    long done = 0, fail = 0, next = start;
+    bool stopped = false;
+    std::string s;
+    for (long i = 0; i < count; ++i) {
+        long seed = start + i;
+        long chunk = seed / CHUNK;
+        if (chunk != curChunk) {
+            if (out) fclose(out);
+            char path[96]; snprintf(path, sizeof path, "/sdcard/Download/gmm_seeds_%02ld.txt", chunk);
+            out = fopen(path, (seed % CHUNK == 0) ? "w" : "a");   // a fresh chunk start truncates, so re-runs never duplicate
+            curChunk = chunk;
+            if (!out) { WriteLog("SCAN aborted: cannot open %s", path); break; }
+        }
+        uint64_t r = fn((uint64_t)(uint32_t)seed, settings, c, d, e, method);
+        int n = Serialize((void*)r, s, true);
+        if (n < 0) ++fail; else fprintf(out, "%ld;%s\n", seed, s.c_str());
+        ++done; next = seed + 1;
+        if ((done & 63) == 0) {
+            if (NowSec() - t0 > budget) break;
+            if (access("/sdcard/Download/gmm_scan.stop", F_OK) == 0) { stopped = true; break; }
+        }
+    }
+    if (out) fclose(out);
+    double dt = NowSec() - t0;
+    if (FILE* f = fopen("/sdcard/Download/gmm_scan_progress.txt", "w")) { fprintf(f, "%ld\n", next); fclose(f); }
+    double ms = done ? dt * 1000.0 / done : 0.0;
+    WriteLog("SCAN end: %ld seeds in %.2fs (%.3f ms/seed), failed=%ld, stopped=%d, next=%ld", done, dt, ms, fail, (int)stopped, next);
+    WriteLog("ESTIMATE: 1,000,000 seeds ~ %.1f minutes at this speed", ms * 1e6 / 1000.0 / 60.0);
+}
+
 static uint64_t Dispatch(int i, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
     Hook& h = g_hooks[i];
     int n = ++h.hits;
@@ -141,6 +269,8 @@ static uint64_t Dispatch(int i, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t 
     }
     RestoreOrig(h);
     uint64_t r = ((fn6)h.target)(a0, a1, a2, a3, a4, a5);
+    if (h.isStatic && std::strcmp(h.name, "bjq::oof") == 0 && !g_scanDone.exchange(true))
+        RunScan(h, a1, a2, a3, a4, a5, r);
     ApplyPatch(h);
     if (log) {
         if (h.isStatic) {
