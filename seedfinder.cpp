@@ -1,5 +1,4 @@
 #include <jni.h>
-#include <android/log.h>
 #include <sys/mman.h>
 #include <link.h>
 #include <unistd.h>
@@ -7,10 +6,19 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
+#include <cstdarg>
 
-#define LOG_TAG "GMM_SeedFinder"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+void WriteLog(const char* fmt, ...) {
+    FILE* f = fopen("/sdcard/Download/seedfinder_diag.txt", "a");
+    if (!f) f = fopen("/data/local/tmp/seedfinder_diag.txt", "a");
+    if (!f) return;
+    va_list args;
+    va_start(args, fmt);
+    vfprintf(f, fmt, args);
+    fprintf(f, "\n");
+    va_end(args);
+    fclose(f);
+}
 
 struct Arm64Hook {
     uint8_t* target = nullptr;
@@ -22,7 +30,7 @@ struct Arm64Hook {
 
         uintptr_t page = reinterpret_cast<uintptr_t>(target) & ~0xFFFULL;
         if (mprotect(reinterpret_cast<void*>(page), 0x2000, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
-            LOGE("mprotect failed at %p", targetAddr);
+            WriteLog("ERROR: mprotect failed at %p", targetAddr);
             return false;
         }
 
@@ -51,8 +59,8 @@ bool hook_oiz_diag(void* instance, int32_t seed, uint64_t packedSettings, const 
     bool extras = (packedSettings & 0xFF) != 0;
     int32_t difficulty = static_cast<int32_t>(packedSettings >> 32);
 
-    LOGI("HOOK HIT! instance=%p seed=%d extras=%d difficulty=%d method=%p",
-         instance, seed, extras, difficulty, method);
+    WriteLog("HOOK HIT! instance=%p seed=%d extras=%d difficulty=%d method=%p",
+             instance, seed, extras, difficulty, method);
 
     g_oizHook.RestoreOrig();
     oiz_raw_t real_oiz = reinterpret_cast<oiz_raw_t>(g_oizHook.target);
@@ -62,7 +70,7 @@ bool hook_oiz_diag(void* instance, int32_t seed, uint64_t packedSettings, const 
     if (instance) {
         znr = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(instance) + 0x68);
     }
-    LOGI("real_oiz returned=%d, instance+0x68 (bjm*)=%p", ok, znr);
+    WriteLog("real_oiz returned=%d, instance+0x68 (bjm*)=%p", ok, znr);
     return ok;
 }
 
@@ -76,7 +84,7 @@ int PhdrCallback(struct dl_phdr_info* info, size_t size, void* data) {
 }
 
 void* InitThread(void*) {
-    LOGI("InitThread running...");
+    WriteLog("InitThread running...");
     uintptr_t loadBias = 0;
     for (int i = 0; i < 100 && loadBias == 0; ++i) {
         dl_iterate_phdr(PhdrCallback, &loadBias);
@@ -84,27 +92,27 @@ void* InitThread(void*) {
     }
 
     if (loadBias == 0) {
-        LOGE("Timed out waiting for libil2cpp.so");
+        WriteLog("Timed out waiting for libil2cpp.so");
         return nullptr;
     }
 
     uintptr_t target = loadBias + 0x2976544;
     uint32_t* insns = reinterpret_cast<uint32_t*>(target);
-    LOGI("libil2cpp loadBias=0x%lx target=0x%lx prologue=[%08x %08x %08x %08x]",
-         loadBias, target, insns[0], insns[1], insns[2], insns[3]);
+    WriteLog("libil2cpp loadBias=0x%lx target=0x%lx prologue=[%08x %08x %08x %08x]",
+             loadBias, target, insns[0], insns[1], insns[2], insns[3]);
 
     if (g_oizHook.Install(reinterpret_cast<void*>(target), reinterpret_cast<void*>(hook_oiz_diag))) {
-        LOGI("Diagnostic hook installed on bjt::oiz!");
+        WriteLog("Diagnostic hook installed on bjt::oiz!");
     }
     return nullptr;
 }
 
-extern "C" __attribute__((constructor))
-void OnLoad() {
-    LOGI("OnLoad() constructor fired!");
+extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
+    WriteLog("=== JNI_OnLoad fired! ===");
     pthread_t pt;
     int rc = pthread_create(&pt, nullptr, InitThread, nullptr);
     if (rc != 0) {
-        LOGE("pthread_create failed: %d", rc);
+        WriteLog("pthread_create failed: %d", rc);
     }
+    return JNI_VERSION_1_6;
 }
