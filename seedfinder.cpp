@@ -1,118 +1,238 @@
+// libseedfinder.so - multi-hook diagnostic (v3)
+// Hooks every candidate seed-generation method found in dump.cs and logs which
+// ones actually fire, with decoded placements. Log: /sdcard/Download/seedfinder_diag.txt
+//
+// ABI (ARM64, IL2CPP): all arguments here are integer registers.
+//   instance methods: x0=this, w1=seed, x2=GenerationSettings packed (8 bytes), x3=MethodInfo*
+//   static methods  : w0=seed, x1=GenerationSettings packed, x2=IList<bjk>, x3=IList<bjl>, w4=maxAttempts, x5=MethodInfo*
+// A uniform 6 x uint64 signature is used so one thunk shape covers both.
+
 #include <jni.h>
 #include <sys/mman.h>
 #include <link.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <time.h>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
 #include <cstdarg>
 
-void WriteLog(const char* fmt, ...) {
-    FILE* f = fopen("/sdcard/Download/seedfinder_diag.txt", "a");
-    if (!f) f = fopen("/data/local/tmp/seedfinder_diag.txt", "a");
-    if (!f) return;
-    va_list args;
-    va_start(args, fmt);
-    vfprintf(f, fmt, args);
-    fprintf(f, "\n");
-    va_end(args);
-    fclose(f);
+static const char* LOG_PATH = "/sdcard/Download/seedfinder_diag.txt";
+static const char* LOG_PATH2 = "/data/local/tmp/seedfinder_diag.txt";
+static std::atomic<bool> g_logLock{false};
+
+static double NowSec() {
+    timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+static double g_t0 = 0;
+
+static void WriteLog(const char* fmt, ...) {
+    while (g_logLock.exchange(true)) usleep(100);
+    FILE* f = fopen(LOG_PATH, "a");
+    if (!f) f = fopen(LOG_PATH2, "a");
+    if (f) {
+        fprintf(f, "[%8.3f] ", NowSec() - g_t0);
+        va_list args; va_start(args, fmt);
+        vfprintf(f, fmt, args);
+        va_end(args);
+        fputc('\n', f);
+        fclose(f);
+    }
+    g_logLock.store(false);
 }
 
-struct Arm64Hook {
-    uint8_t* target = nullptr;
-    uint8_t origBytes[16]{};
+// ---- IL2CPP helpers (layout from dump.cs) ----
+// Il2CppString: length int32 at 0x10, UTF-16 chars at 0x14
+static void Il2cppStr(const void* s, char* out, size_t cap) {
+    if (!s) { snprintf(out, cap, "(null)"); return; }
+    int32_t len = *reinterpret_cast<const int32_t*>((const uint8_t*)s + 0x10);
+    const uint16_t* ch = reinterpret_cast<const uint16_t*>((const uint8_t*)s + 0x14);
+    if (len < 0 || len > 200) { snprintf(out, cap, "(badlen %d)", len); return; }
+    size_t n = 0;
+    for (int i = 0; i < len && n + 1 < cap; ++i) out[n++] = ch[i] < 128 ? (char)ch[i] : '?';
+    out[n] = 0;
+}
 
-    bool Install(void* targetAddr, void* replacementFn) {
-        target = reinterpret_cast<uint8_t*>(targetAddr);
-        memcpy(origBytes, target, 16);
-
-        uintptr_t page = reinterpret_cast<uintptr_t>(target) & ~0xFFFULL;
-        if (mprotect(reinterpret_cast<void*>(page), 0x2000, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
-            WriteLog("ERROR: mprotect failed at %p", targetAddr);
-            return false;
-        }
-
-        uint32_t* code = reinterpret_cast<uint32_t*>(target);
-        code[0] = 0x58000050; // LDR X16, #8
-        code[1] = 0xD61F0200; // BR X16
-        *reinterpret_cast<uint64_t*>(&code[2]) = reinterpret_cast<uint64_t>(replacementFn);
-        __builtin___clear_cache(reinterpret_cast<char*>(target), reinterpret_cast<char*>(target + 16));
-        return true;
+// Dump a bjm*: zmt@0x10 (int), zmu@0x14 (bool), zmv@0x18 (int), zmw@0x20 (List<Placement>), zmx@0x28 (string)
+// List<T>: _items@0x10, _size@0x18 ; array data starts at 0x20 ; Placement = 24 bytes {string*,int,string*}
+static void DumpBjm(const void* bjm, int maxRows) {
+    if (!bjm) { WriteLog("  bjm = null"); return; }
+    const uint8_t* b = (const uint8_t*)bjm;
+    int32_t zmt = *(const int32_t*)(b + 0x10);
+    uint8_t zmu = *(b + 0x14);
+    int32_t zmv = *(const int32_t*)(b + 0x18);
+    const uint8_t* list = *(const uint8_t* const*)(b + 0x20);
+    WriteLog("  bjm=%p zmt=%d zmu=%d zmv=%d list=%p", bjm, zmt, zmu, zmv, list);
+    if (!list) return;
+    const uint8_t* items = *(const uint8_t* const*)(list + 0x10);
+    int32_t size = *(const int32_t*)(list + 0x18);
+    WriteLog("  placements: %d (items=%p)", size, items);
+    if (!items || size < 0 || size > 5000) return;
+    for (int i = 0; i < size && i < maxRows; ++i) {
+        const uint8_t* p = items + 0x20 + i * 24;
+        char a[96], c[96];
+        Il2cppStr(*(void* const*)(p + 0x0), a, sizeof a);
+        int32_t copy = *(const int32_t*)(p + 0x8);
+        Il2cppStr(*(void* const*)(p + 0x10), c, sizeof c);
+        WriteLog("    [%d] item=%s copy=%d spot=%s", i, a, copy, c);
     }
+}
 
-    void RestoreOrig() {
-        if (!target) return;
-        uintptr_t page = reinterpret_cast<uintptr_t>(target) & ~0xFFFULL;
-        if (mprotect(reinterpret_cast<void*>(page), 0x2000, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
-            memcpy(target, origBytes, 16);
-            __builtin___clear_cache(reinterpret_cast<char*>(target), reinterpret_cast<char*>(target + 16));
-        }
-    }
+// ---- hook engine (restore/call/re-patch; fine for a diagnostic) ----
+struct Hook {
+    const char* name;
+    uintptr_t rva;
+    bool isStatic;      // true: bjm* result in x0 ; false: result bool, bjm at this+0x68
+    uint8_t* target;
+    uint8_t orig[16];
+    uint8_t patch[16];
+    std::atomic<int> hits{0};
+    std::atomic<bool> busy{false};
 };
 
-Arm64Hook g_oizHook;
-using oiz_raw_t = bool (*)(void* instance, int32_t seed, uint64_t packedSettings, const void* method);
+static Hook g_hooks[] = {
+    {"bjt::oiz",  0x2976544, false},
+    {"bjt::hbb",  0x297804C, false},
+    {"bjt::nox",  0x2979AC4, false},
+    {"bjt::opj",  0x2972C2C, false},
+    {"bjq::oof",  0x295CBEC, true},
+    {"bjq::nlf",  0x2965788, true},
+    {"bjq::lvn",  0x296A168, true},
+    {"bjq::dko",  0x296D600, true},
+    {"bjq::mor",  0x296E3A8, true},
+    {"bjt::Start",0x29805CC, false},
+};
+static const int NHOOKS = sizeof(g_hooks) / sizeof(g_hooks[0]);
 
-bool hook_oiz_diag(void* instance, int32_t seed, uint64_t packedSettings, const void* method) {
-    bool extras = (packedSettings & 0xFF) != 0;
-    int32_t difficulty = static_cast<int32_t>(packedSettings >> 32);
+// captured for the future scanner
+static std::atomic<void*> g_lastIListC{nullptr};
+static std::atomic<void*> g_lastIListD{nullptr};
+static std::atomic<void*> g_lastMethodInfo{nullptr};
 
-    WriteLog("HOOK HIT! instance=%p seed=%d extras=%d difficulty=%d method=%p",
-             instance, seed, extras, difficulty, method);
+using fn6 = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 
-    g_oizHook.RestoreOrig();
-    oiz_raw_t real_oiz = reinterpret_cast<oiz_raw_t>(g_oizHook.target);
-    bool ok = real_oiz(instance, seed, packedSettings, method);
+static void ApplyPatch(Hook& h)   { memcpy(h.target, h.patch, 16); __builtin___clear_cache((char*)h.target, (char*)h.target + 16); }
+static void RestoreOrig(Hook& h)  { memcpy(h.target, h.orig, 16);  __builtin___clear_cache((char*)h.target, (char*)h.target + 16); }
 
-    void* znr = nullptr;
-    if (instance) {
-        znr = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(instance) + 0x68);
+static uint64_t Dispatch(int i, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
+    Hook& h = g_hooks[i];
+    int n = ++h.hits;
+    if (h.busy.exchange(true)) {            // re-entrant / concurrent: just call through unpatched
+        RestoreOrig(h);
+        uint64_t r = ((fn6)h.target)(a0, a1, a2, a3, a4, a5);
+        ApplyPatch(h);
+        return r;
     }
-    WriteLog("real_oiz returned=%d, instance+0x68 (bjm*)=%p", ok, znr);
+    bool log = n <= 20;
+    if (log) {
+        if (h.isStatic)
+            WriteLog("HIT %s #%d seed=%d settings=0x%llx extras=%d diff=%d c=%p d=%p e=%d method=%p",
+                     h.name, n, (int32_t)a0, (unsigned long long)a1, (int)(a1 & 0xFF), (int32_t)(a1 >> 32),
+                     (void*)a2, (void*)a3, (int32_t)a4, (void*)a5);
+        else
+            WriteLog("HIT %s #%d this=%p seed=%d settings=0x%llx extras=%d diff=%d method=%p",
+                     h.name, n, (void*)a0, (int32_t)a1, (unsigned long long)a2, (int)(a2 & 0xFF), (int32_t)(a2 >> 32), (void*)a3);
+    }
+    if (h.isStatic) {
+        g_lastIListC = (void*)a2; g_lastIListD = (void*)a3; g_lastMethodInfo = (void*)a5;
+    }
+    RestoreOrig(h);
+    uint64_t r = ((fn6)h.target)(a0, a1, a2, a3, a4, a5);
+    ApplyPatch(h);
+    if (log) {
+        if (h.isStatic) {
+            if (n <= 2) DumpBjm((void*)r, 60);
+            else WriteLog("  %s returned bjm=%p", h.name, (void*)r);
+        } else {
+            WriteLog("  %s returned=%d", h.name, (int)(r & 0xFF));
+            if (a0 && std::strcmp(h.name, "bjt::Start") != 0) {
+                const void* bjm = *(void* const*)((const uint8_t*)a0 + 0x68);
+                if (n <= 2) DumpBjm(bjm, 60);
+            }
+        }
+    }
+    h.busy.store(false);
+    return r;
+}
+
+template <int I>
+static uint64_t Thunk(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
+    return Dispatch(I, a0, a1, a2, a3, a4, a5);
+}
+static void* g_thunks[] = {
+    (void*)Thunk<0>, (void*)Thunk<1>, (void*)Thunk<2>, (void*)Thunk<3>, (void*)Thunk<4>,
+    (void*)Thunk<5>, (void*)Thunk<6>, (void*)Thunk<7>, (void*)Thunk<8>, (void*)Thunk<9>,
+};
+
+static bool InstallHook(Hook& h, void* thunk, uintptr_t bias) {
+    h.target = reinterpret_cast<uint8_t*>(bias + h.rva);
+    memcpy(h.orig, h.target, 16);
+    uintptr_t start = reinterpret_cast<uintptr_t>(h.target) & ~0xFFFULL;
+    uintptr_t end = (reinterpret_cast<uintptr_t>(h.target) + 16 + 0xFFF) & ~0xFFFULL;
+    if (mprotect(reinterpret_cast<void*>(start), end - start, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        WriteLog("ERROR mprotect failed for %s at %p", h.name, h.target);
+        return false;
+    }
+    uint32_t* code = reinterpret_cast<uint32_t*>(h.patch);
+    code[0] = 0x58000050;   // LDR X16, #8
+    code[1] = 0xD61F0200;   // BR  X16
+    *reinterpret_cast<uint64_t*>(&code[2]) = reinterpret_cast<uint64_t>(thunk);
+    ApplyPatch(h);
+    // verify the patch actually landed
+    bool ok = memcmp(h.target, h.patch, 16) == 0;
+    uint32_t* o = reinterpret_cast<uint32_t*>(h.orig);
+    WriteLog("%s @%p orig=[%08x %08x %08x %08x] patch_verified=%d", h.name, h.target, o[0], o[1], o[2], o[3], (int)ok);
     return ok;
 }
 
-int PhdrCallback(struct dl_phdr_info* info, size_t size, void* data) {
+// ---- load bias ----
+static int PhdrCallback(struct dl_phdr_info* info, size_t, void* data) {
     if (info->dlpi_name && strstr(info->dlpi_name, "libil2cpp.so")) {
-        uintptr_t* outBias = reinterpret_cast<uintptr_t*>(data);
-        *outBias = static_cast<uintptr_t>(info->dlpi_addr);
+        *reinterpret_cast<uintptr_t*>(data) = static_cast<uintptr_t>(info->dlpi_addr);
         return 1;
     }
     return 0;
 }
 
-void* InitThread(void*) {
-    WriteLog("InitThread running...");
-    uintptr_t loadBias = 0;
-    for (int i = 0; i < 100 && loadBias == 0; ++i) {
-        dl_iterate_phdr(PhdrCallback, &loadBias);
-        if (loadBias == 0) usleep(100000);
-    }
-
-    if (loadBias == 0) {
-        WriteLog("Timed out waiting for libil2cpp.so");
-        return nullptr;
-    }
-
-    uintptr_t target = loadBias + 0x2976544;
-    uint32_t* insns = reinterpret_cast<uint32_t*>(target);
-    WriteLog("libil2cpp loadBias=0x%lx target=0x%lx prologue=[%08x %08x %08x %08x]",
-             loadBias, target, insns[0], insns[1], insns[2], insns[3]);
-
-    if (g_oizHook.Install(reinterpret_cast<void*>(target), reinterpret_cast<void*>(hook_oiz_diag))) {
-        WriteLog("Diagnostic hook installed on bjt::oiz!");
+static void* Heartbeat(void*) {
+    for (int i = 0; i < 60; ++i) {
+        sleep(5);
+        char buf[512]; int n = 0;
+        n += snprintf(buf + n, sizeof buf - n, "alive:");
+        for (int k = 0; k < NHOOKS; ++k) n += snprintf(buf + n, sizeof buf - n, " %s=%d", g_hooks[k].name, g_hooks[k].hits.load());
+        WriteLog("%s", buf);
     }
     return nullptr;
 }
 
-extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
-    WriteLog("=== JNI_OnLoad fired! ===");
+static void* InitThread(void*) {
+    WriteLog("InitThread running (pid=%d)", getpid());
+    uintptr_t bias = 0;
+    for (int i = 0; i < 300 && bias == 0; ++i) {
+        dl_iterate_phdr(PhdrCallback, &bias);
+        if (!bias) usleep(100000);
+    }
+    if (!bias) { WriteLog("Timed out waiting for libil2cpp.so"); return nullptr; }
+    WriteLog("libil2cpp loadBias=0x%lx", (unsigned long)bias);
+
+    int okCount = 0;
+    for (int i = 0; i < NHOOKS; ++i) if (InstallHook(g_hooks[i], g_thunks[i], bias)) ++okCount;
+    WriteLog("hooks installed: %d / %d", okCount, NHOOKS);
+
+    pthread_t hb; pthread_create(&hb, nullptr, Heartbeat, nullptr);
+    return nullptr;
+}
+
+extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM*, void*) {
+    g_t0 = NowSec();
+    FILE* f = fopen(LOG_PATH, "w");           // truncate old log
+    if (f) fclose(f);
+    WriteLog("=== JNI_OnLoad fired (v3 multi-hook) ===");
     pthread_t pt;
     int rc = pthread_create(&pt, nullptr, InitThread, nullptr);
-    if (rc != 0) {
-        WriteLog("pthread_create failed: %d", rc);
-    }
+    if (rc != 0) WriteLog("pthread_create failed: %d", rc);
     return JNI_VERSION_1_6;
 }
