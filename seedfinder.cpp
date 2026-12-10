@@ -108,6 +108,9 @@ static Hook g_hooks[] = {
 };
 static const int NHOOKS = sizeof(g_hooks) / sizeof(g_hooks[0]);
 
+static uintptr_t g_bias = 0;
+static std::atomic<void*> g_bjtThis{nullptr};
+
 // captured for the future scanner
 static std::atomic<void*> g_lastIListC{nullptr};
 static std::atomic<void*> g_lastIListD{nullptr};
@@ -124,6 +127,7 @@ static void RestoreOrig(Hook& h)  { memcpy(h.target, h.orig, 16);  __builtin___c
 //   start = -1 resumes from gmm_scan_progress.txt. Default if missing: 0 100 30
 // Output: /sdcard/Download/gmm_seed_locations.txt  (one line per seed: seed;Item=Spot|Item=Spot|...)
 static std::atomic<bool> g_scanDone{false};
+static std::atomic<long> g_scanProg{0}, g_scanTotal{0}, g_scanNext{0};   // shown in the heartbeat line
 
 static int Serialize(const void* bjm, std::string& out, bool skipFixed = false) {
     out.clear();
@@ -191,6 +195,47 @@ static void DumpDefs(uint64_t c, uint64_t d) {
     WriteLog("DEFS dumped to /sdcard/Download/gmm_defs_dump.txt");
 }
 
+
+// ---- spot map: id -> scene name, hierarchy path, world position (read from the live bju spawn points) ----
+struct V3 { float x, y, z; };
+static std::string ObjName(void* o) {
+    typedef void* (*fn_t)(void*, const void*);
+    char buf[128];
+    void* str = ((fn_t)(g_bias + 0x5204090))(o, nullptr);      // UnityEngine.Object::get_name
+    Il2cppStr(str, buf, sizeof buf);
+    return buf;
+}
+static void DumpSpotMap() {
+    void* bjt = g_bjtThis.load();
+    if (!bjt || !g_bias) { WriteLog("SPOTMAP: no bjt instance captured"); return; }
+    typedef void* (*fn_tr)(void*, const void*);
+    typedef V3    (*fn_pos)(void*, const void*);
+    fn_tr  get_transform = (fn_tr)(g_bias + 0x51FAA3C);        // Component::get_transform
+    fn_pos get_position  = (fn_pos)(g_bias + 0x520C7EC);       // Transform::get_position
+    fn_tr  get_parent    = (fn_tr)(g_bias + 0x520C714);        // Transform::get_parent
+    int n; auto pts = ListItems(*(void* const*)((const uint8_t*)bjt + 0x28), n);   // bjt.spawnPoints (List<bju>)
+    FILE* f = fopen("/sdcard/Download/gmm_spots_map.txt", "w");
+    if (!f) { WriteLog("SPOTMAP: cannot open output"); return; }
+    fprintf(f, "# id | hierarchy path | x,y,z (world) | maxSize startsClosed puzzleReward extrasOnly\n");
+    int ok = 0;
+    for (int i = 0; i < n; ++i) {
+        const uint8_t* o = pts[i]; if (!o) continue;
+        try {
+            char id[64]; Il2cppStr(*(void* const*)(o + 0x20), id, sizeof id);
+            void* tr = get_transform((void*)o, nullptr);
+            V3 pos = get_position(tr, nullptr);
+            std::string path = ObjName((void*)o);
+            void* par = get_parent(tr, nullptr);
+            for (int d = 0; par && d < 8; ++d) { path = ObjName(par) + "/" + path; par = get_parent(par, nullptr); }
+            fprintf(f, "%s | %s | %.2f,%.2f,%.2f | %d %d %d %d\n", id, path.c_str(), pos.x, pos.y, pos.z,
+                    *(const int32_t*)(o + 0x40), o[0x6A], o[0x68], o[0x69]);
+            ++ok;
+        } catch (...) { fprintf(f, "# spot %d: exception while reading\n", i); }
+    }
+    fclose(f);
+    WriteLog("SPOTMAP: wrote %d of %d spawn points to /sdcard/Download/gmm_spots_map.txt", ok, n);
+}
+
 static void RunScan(Hook& h, uint64_t settings, uint64_t c, uint64_t d, uint64_t e, uint64_t method, uint64_t gameResult) {
     fn6 fn = (fn6)h.target;   // patch is currently removed, so this is the real function
     long start = 0, count = 50, budget = 30;
@@ -199,8 +244,11 @@ static void RunScan(Hook& h, uint64_t settings, uint64_t c, uint64_t d, uint64_t
         start = 0;
         if (FILE* f = fopen("/sdcard/Download/gmm_scan_progress.txt", "r")) { fscanf(f, "%ld", &start); fclose(f); }
     }
+    g_scanTotal = count;
+    remove("/sdcard/Download/gmm_scan.stop");   // a leftover stop file must not abort a fresh run
     WriteLog("SCAN begin start=%ld count=%ld budget=%lds settings=0x%llx", start, count, budget, (unsigned long long)settings);
     DumpDefs(c, d);
+    DumpSpotMap();
 
     // self-check: re-run the game's own seed and compare with what the game got
     int32_t gameSeed = gameResult ? *(const int32_t*)((const uint8_t*)gameResult + 0x10) : 0;
@@ -223,7 +271,7 @@ static void RunScan(Hook& h, uint64_t settings, uint64_t c, uint64_t d, uint64_t
         long chunk = seed / CHUNK;
         if (chunk != curChunk) {
             if (out) fclose(out);
-            char path[96]; snprintf(path, sizeof path, "/sdcard/Download/gmm_seeds_%02ld.txt", chunk);
+            char path[128]; snprintf(path, sizeof path, "/sdcard/Download/gmm_e%d_d%d_seeds_%02ld.txt", (int)(settings & 0xFF), (int)(settings >> 32), chunk);
             out = fopen(path, (seed % CHUNK == 0) ? "w" : "a");   // a fresh chunk start truncates, so re-runs never duplicate
             curChunk = chunk;
             if (!out) { WriteLog("SCAN aborted: cannot open %s", path); break; }
@@ -231,7 +279,12 @@ static void RunScan(Hook& h, uint64_t settings, uint64_t c, uint64_t d, uint64_t
         uint64_t r = fn((uint64_t)(uint32_t)seed, settings, c, d, e, method);
         int n = Serialize((void*)r, s, true);
         if (n < 0) ++fail; else fprintf(out, "%ld;%s\n", seed, s.c_str());
-        ++done; next = seed + 1;
+        ++done; next = seed + 1; g_scanProg = done;
+        g_scanNext = next;
+        if ((done % 2000) == 0) {            // survive a crash / kill: save progress as we go
+            fflush(out);
+            if (FILE* pf = fopen("/sdcard/Download/gmm_scan_progress.txt", "w")) { fprintf(pf, "%ld\n", next); fclose(pf); }
+        }
         if ((done & 63) == 0) {
             if (NowSec() - t0 > budget) break;
             if (access("/sdcard/Download/gmm_scan.stop", F_OK) == 0) { stopped = true; break; }
@@ -248,6 +301,7 @@ static void RunScan(Hook& h, uint64_t settings, uint64_t c, uint64_t d, uint64_t
 static uint64_t Dispatch(int i, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
     Hook& h = g_hooks[i];
     int n = ++h.hits;
+    if (std::strcmp(h.name, "bjt::opj") == 0) g_bjtThis = (void*)a0;   // the bjt instance owns the spawn point list
     if (h.busy.exchange(true)) {            // re-entrant / concurrent: just call through unpatched
         RestoreOrig(h);
         uint64_t r = ((fn6)h.target)(a0, a1, a2, a3, a4, a5);
@@ -328,11 +382,12 @@ static int PhdrCallback(struct dl_phdr_info* info, size_t, void* data) {
 }
 
 static void* Heartbeat(void*) {
-    for (int i = 0; i < 60; ++i) {
+    for (;;) {
         sleep(5);
-        char buf[512]; int n = 0;
+        char buf[640]; int n = 0;
         n += snprintf(buf + n, sizeof buf - n, "alive:");
         for (int k = 0; k < NHOOKS; ++k) n += snprintf(buf + n, sizeof buf - n, " %s=%d", g_hooks[k].name, g_hooks[k].hits.load());
+        n += snprintf(buf + n, sizeof buf - n, " scan=%ld/%ld done=%d next=%ld", g_scanProg.load(), g_scanTotal.load(), (int)g_scanDone.load(), g_scanNext.load());
         WriteLog("%s", buf);
     }
     return nullptr;
@@ -346,6 +401,7 @@ static void* InitThread(void*) {
         if (!bias) usleep(100000);
     }
     if (!bias) { WriteLog("Timed out waiting for libil2cpp.so"); return nullptr; }
+    g_bias = bias;
     WriteLog("libil2cpp loadBias=0x%lx", (unsigned long)bias);
 
     int okCount = 0;
