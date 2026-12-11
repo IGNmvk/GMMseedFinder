@@ -1,11 +1,3 @@
-// libseedfinder.so - multi-hook diagnostic (v3)
-// Hooks every candidate seed-generation method found in dump.cs and logs which
-// ones actually fire, with decoded placements. Log: /sdcard/Download/seedfinder_diag.txt
-//
-// ABI (ARM64, IL2CPP): all arguments here are integer registers.
-//   instance methods: x0=this, w1=seed, x2=GenerationSettings packed (8 bytes), x3=MethodInfo*
-//   static methods  : w0=seed, x1=GenerationSettings packed, x2=IList<bjk>, x3=IList<bjl>, w4=maxAttempts, x5=MethodInfo*
-// A uniform 6 x uint64 signature is used so one thunk shape covers both.
 
 #include <jni.h>
 #include <sys/mman.h>
@@ -25,433 +17,1542 @@
 
 static const char* LOG_PATH = "/sdcard/Download/seedfinder_diag.txt";
 static const char* LOG_PATH2 = "/data/local/tmp/seedfinder_diag.txt";
+
 static std::atomic<bool> g_logLock{false};
+static double g_t0 = 0;
+
+static JavaVM* g_vm = nullptr;
+static jclass g_unityPlayerClass = nullptr;
 
 static double NowSec() {
-    timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
     return ts.tv_sec + ts.tv_nsec / 1e9;
 }
-static double g_t0 = 0;
 
 static void WriteLog(const char* fmt, ...) {
     while (g_logLock.exchange(true)) usleep(100);
+
     FILE* f = fopen(LOG_PATH, "a");
     if (!f) f = fopen(LOG_PATH2, "a");
+
     if (f) {
         fprintf(f, "[%8.3f] ", NowSec() - g_t0);
-        va_list args; va_start(args, fmt);
+
+        va_list args;
+        va_start(args, fmt);
         vfprintf(f, fmt, args);
         va_end(args);
+
         fputc('\n', f);
         fclose(f);
     }
+
     g_logLock.store(false);
 }
 
-// ---- IL2CPP helpers (layout from dump.cs) ----
-// Il2CppString: length int32 at 0x10, UTF-16 chars at 0x14
+// ------------------------------------------------------------
+// Android toast
+// ------------------------------------------------------------
+
+static void ShowToast(const char* message) {
+    if (!g_vm || !g_unityPlayerClass) {
+        WriteLog("TOAST: Java references unavailable");
+        return;
+    }
+
+    JNIEnv* env = nullptr;
+    bool attached = false;
+
+    jint status = g_vm->GetEnv((void**)&env, JNI_VERSION_1_6);
+
+    if (status == JNI_EDETACHED) {
+        if (g_vm->AttachCurrentThread(&env, nullptr) != JNI_OK) {
+            WriteLog("TOAST: AttachCurrentThread failed");
+            return;
+        }
+        attached = true;
+    } else if (status != JNI_OK) {
+        WriteLog("TOAST: GetEnv failed");
+        return;
+    }
+
+    jobject activity = nullptr;
+    jclass toastClass = nullptr;
+    jstring text = nullptr;
+    jobject toast = nullptr;
+
+    jfieldID activityField = env->GetStaticFieldID(
+        g_unityPlayerClass,
+        "currentActivity",
+        "Landroid/app/Activity;"
+    );
+
+    if (activityField)
+        activity = env->GetStaticObjectField(
+            g_unityPlayerClass, activityField
+        );
+
+    if (activity)
+        toastClass = env->FindClass("android/widget/Toast");
+
+    if (toastClass) {
+        jmethodID makeText = env->GetStaticMethodID(
+            toastClass,
+            "makeText",
+            "(Landroid/content/Context;Ljava/lang/CharSequence;I)Landroid/widget/Toast;"
+        );
+
+        if (makeText) {
+            text = env->NewStringUTF(message);
+
+            if (text) {
+                toast = env->CallStaticObjectMethod(
+                    toastClass,
+                    makeText,
+                    activity,
+                    text,
+                    1
+                );
+
+                if (toast) {
+                    jmethodID show = env->GetMethodID(
+                        toastClass, "show", "()V"
+                    );
+
+                    if (show)
+                        env->CallVoidMethod(toast, show);
+                }
+            }
+        }
+    }
+
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+    }
+
+    if (toast) env->DeleteLocalRef(toast);
+    if (text) env->DeleteLocalRef(text);
+    if (toastClass) env->DeleteLocalRef(toastClass);
+    if (activity) env->DeleteLocalRef(activity);
+
+    if (attached)
+        g_vm->DetachCurrentThread();
+}
+
+// ------------------------------------------------------------
+// IL2CPP string helper
+// ------------------------------------------------------------
+
 static void Il2cppStr(const void* s, char* out, size_t cap) {
-    if (!s) { snprintf(out, cap, "(null)"); return; }
-    int32_t len = *reinterpret_cast<const int32_t*>((const uint8_t*)s + 0x10);
-    const uint16_t* ch = reinterpret_cast<const uint16_t*>((const uint8_t*)s + 0x14);
-    if (len < 0 || len > 200) { snprintf(out, cap, "(badlen %d)", len); return; }
+    if (!s) {
+        snprintf(out, cap, "(null)");
+        return;
+    }
+
+    int32_t len = *reinterpret_cast<const int32_t*>(
+        (const uint8_t*)s + 0x10
+    );
+
+    const uint16_t* ch = reinterpret_cast<const uint16_t*>(
+        (const uint8_t*)s + 0x14
+    );
+
+    if (len < 0 || len > 200) {
+        snprintf(out, cap, "(badlen %d)", len);
+        return;
+    }
+
     size_t n = 0;
-    for (int i = 0; i < len && n + 1 < cap; ++i) out[n++] = ch[i] < 128 ? (char)ch[i] : '?';
+
+    for (int i = 0; i < len && n + 1 < cap; ++i)
+        out[n++] = ch[i] < 128 ? (char)ch[i] : '?';
+
     out[n] = 0;
 }
 
-// Dump a bjm*: zmt@0x10 (int), zmu@0x14 (bool), zmv@0x18 (int), zmw@0x20 (List<Placement>), zmx@0x28 (string)
-// List<T>: _items@0x10, _size@0x18 ; array data starts at 0x20 ; Placement = 24 bytes {string*,int,string*}
+// ------------------------------------------------------------
+// Named spot mapping: S01-S85
+// ------------------------------------------------------------
+
+static const char* const g_spotNames[86] = {
+    "",
+    "CarTrunk",
+    "SpiderCellarBars",
+    "SpiderCellarBox",
+    "SaunaBench",
+    "SpiderCellarScrewdriverPlate",
+    "CarGlovebox",
+    "GarageWallShelf",
+    "GarageWorkbench",
+    "SpiderCellarWallShelf",
+    "SpiderCellarBox1",
+    "SpiderCellarIronBarBox2",
+    "SpiderCellarRightRoomBox",
+    "Well",
+    "SpiderCellarGarageExit",
+    "CrankPlaceFloor",
+    "TargetRoomSpot1",
+    "ChestPuzzle",
+    "SewerCage",
+    "Safe",
+    "TargetRoomSpot2",
+    "StairsScrewdriverPanel",
+    "TargetRoomTable1",
+    "TargetRoomTable2",
+    "BasementWorkbench",
+    "DirtRoomTable",
+    "SpongeRoomWall",
+    "CrowRoomCabinet",
+    "CrowRoomFireplace",
+    "SpiderCellarDrainBox",
+    "PepperSprayBench",
+    "GuillotineMelon",
+    "Playhouse",
+    "KitchenCab2",
+    "ShedLeftShelf",
+    "MeatRoomTable1",
+    "ShedRightShelf1",
+    "TVStand",
+    "AbandonedStorageBarrel",
+    "StudyCabinet",
+    "ShedRightShelf2",
+    "AbandonedCloset",
+    "AbandonedStorageTable",
+    "CrowCage",
+    "StudyDrawerRightShelf",
+    "StudyDrawerLeftShelf",
+    "DiningWindowCabinet1",
+    "MeatRoomTable2",
+    "AbandonedStorage",
+    "KitchenCounter",
+    "Microwave",
+    "Fridge",
+    "StudyCabinetUpperShelf",
+    "PepperSprayTable",
+    "DiningWindowCabinet2",
+    "UpKitchenCabR",
+    "PepperSprayWall",
+    "UpKitchenCabL",
+    "SecretRoomShelf1",
+    "FridgeUpperSpot",
+    "DiningWallShelf",
+    "CrossbowRoomDrawer",
+    "TeddyAreaShelf1",
+    "SecretRoomShelf2",
+    "TeddyAreaShelf2",
+    "BookshelfRoom",
+    "CrossbowDrawerRight",
+    "CrossbowDrawerLeft",
+    "SecretRoomUpperShelf",
+    "Toilet",
+    "MainRoomDrawer",
+    "Bedroom1DrawerOpenShelf",
+    "Bedroom2DrawerLowerShelf",
+    "Bedroom1DrawerUpperShelf",
+    "Bedroom1DrawerLeftShelf",
+    "Bedroom2DrawerRightShelf",
+    "Bedroom2DrawerLeftShelf",
+    "ScrewdriverShelf",
+    "JailRoomBehindChair",
+    "AtticCrawlSpace",
+    "JailRoom",
+    "CribRoomRightDrawer",
+    "JailRoomVent",
+    "AtticSpiderCabinet",
+    "CribDrawerTop",
+    "CribRoomLeftShelf"
+};
+
+static const char* GetSpotName(const char* id) {
+    if (!id ||
+        id[0] != 'S' ||
+        id[1] < '0' || id[1] > '9' ||
+        id[2] < '0' || id[2] > '9' ||
+        id[3] != '\0') {
+        return id;
+    }
+
+    int number = (id[1] - '0') * 10 + (id[2] - '0');
+
+    if (number < 1 || number > 85)
+        return id;
+
+    return g_spotNames[number];
+}
+
+// ------------------------------------------------------------
+// bjm result inspection
+// ------------------------------------------------------------
+
 static void DumpBjm(const void* bjm, int maxRows) {
-    if (!bjm) { WriteLog("  bjm = null"); return; }
+    if (!bjm) {
+        WriteLog("  bjm = null");
+        return;
+    }
+
     const uint8_t* b = (const uint8_t*)bjm;
+
     int32_t zmt = *(const int32_t*)(b + 0x10);
     uint8_t zmu = *(b + 0x14);
     int32_t zmv = *(const int32_t*)(b + 0x18);
+
     const uint8_t* list = *(const uint8_t* const*)(b + 0x20);
-    WriteLog("  bjm=%p zmt=%d zmu=%d zmv=%d list=%p", bjm, zmt, zmu, zmv, list);
+
+    WriteLog(
+        "  bjm=%p zmt=%d zmu=%d zmv=%d list=%p",
+        bjm, zmt, zmu, zmv, list
+    );
+
     if (!list) return;
+
     const uint8_t* items = *(const uint8_t* const*)(list + 0x10);
     int32_t size = *(const int32_t*)(list + 0x18);
+
     WriteLog("  placements: %d (items=%p)", size, items);
+
     if (!items || size < 0 || size > 5000) return;
+
     for (int i = 0; i < size && i < maxRows; ++i) {
         const uint8_t* p = items + 0x20 + i * 24;
+
         char a[96], c[96];
+
         Il2cppStr(*(void* const*)(p + 0x0), a, sizeof a);
+
         int32_t copy = *(const int32_t*)(p + 0x8);
+
         Il2cppStr(*(void* const*)(p + 0x10), c, sizeof c);
-        WriteLog("    [%d] item=%s copy=%d spot=%s", i, a, copy, c);
+
+        WriteLog(
+            "    [%d] item=%s copy=%d spot=%s",
+            i, a, copy, c
+        );
     }
 }
 
-// ---- hook engine (restore/call/re-patch; fine for a diagnostic) ----
+// ------------------------------------------------------------
+// Hook engine
+// ------------------------------------------------------------
+
 struct Hook {
     const char* name;
     uintptr_t rva;
-    bool isStatic;      // true: bjm* result in x0 ; false: result bool, bjm at this+0x68
+    bool isStatic;
+
     uint8_t* target;
     uint8_t orig[16];
     uint8_t patch[16];
+
     std::atomic<int> hits{0};
     std::atomic<bool> busy{false};
 };
 
 static Hook g_hooks[] = {
-    {"bjt::oiz",  0x2976544, false},
-    {"bjt::hbb",  0x297804C, false},
-    {"bjt::nox",  0x2979AC4, false},
-    {"bjt::opj",  0x2972C2C, false},
-    {"bjq::oof",  0x295CBEC, true},
-    {"bjq::nlf",  0x2965788, true},
-    {"bjq::lvn",  0x296A168, true},
-    {"bjq::dko",  0x296D600, true},
-    {"bjq::mor",  0x296E3A8, true},
-    {"bjt::Start",0x29805CC, false},
+    {"bjt::oiz",   0x2976544, false},
+    {"bjt::hbb",   0x297804C, false},
+    {"bjt::nox",   0x2979AC4, false},
+    {"bjt::opj",   0x2972C2C, false},
+    {"bjq::oof",   0x295CBEC, true},
+    {"bjq::nlf",   0x2965788, true},
+    {"bjq::lvn",   0x296A168, true},
+    {"bjq::dko",   0x296D600, true},
+    {"bjq::mor",   0x296E3A8, true},
+    {"bjt::Start", 0x29805CC, false}
 };
-static const int NHOOKS = sizeof(g_hooks) / sizeof(g_hooks[0]);
+
+static const int NHOOKS =
+    sizeof(g_hooks) / sizeof(g_hooks[0]);
 
 static uintptr_t g_bias = 0;
-static std::atomic<void*> g_bjtThis{nullptr};
 
-// captured for the future scanner
+static std::atomic<void*> g_bjtThis{nullptr};
 static std::atomic<void*> g_lastIListC{nullptr};
 static std::atomic<void*> g_lastIListD{nullptr};
 static std::atomic<void*> g_lastMethodInfo{nullptr};
 
-using fn6 = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+using fn6 = uint64_t (*)(
+    uint64_t, uint64_t, uint64_t,
+    uint64_t, uint64_t, uint64_t
+);
 
-static void ApplyPatch(Hook& h)   { memcpy(h.target, h.patch, 16); __builtin___clear_cache((char*)h.target, (char*)h.target + 16); }
-static void RestoreOrig(Hook& h)  { memcpy(h.target, h.orig, 16);  __builtin___clear_cache((char*)h.target, (char*)h.target + 16); }
+static void ApplyPatch(Hook& h) {
+    memcpy(h.target, h.patch, 16);
 
-
-// ---- scanner: runs on the game thread inside the first bjq::oof hit ----
-// Config file /sdcard/Download/gmm_scan.cfg : "start count budget_seconds"
-//   start = -1 resumes from gmm_scan_progress.txt. Default if missing: 0 100 30
-// Output: /sdcard/Download/gmm_seed_locations.txt  (one line per seed: seed;Item=Spot|Item=Spot|...)
-static std::atomic<bool> g_scanDone{false};
-static std::atomic<long> g_scanProg{0}, g_scanTotal{0}, g_scanNext{0};   // shown in the heartbeat line
-
-static int Serialize(const void* bjm, std::string& out, bool skipFixed = false) {
-    out.clear();
-    if (!bjm) return -1;
-    const uint8_t* list = *(const uint8_t* const*)((const uint8_t*)bjm + 0x20);
-    if (!list) return -1;
-    const uint8_t* items = *(const uint8_t* const*)(list + 0x10);
-    int32_t size = *(const int32_t*)(list + 0x18);
-    if (!items || size < 0 || size > 5000) return -1;
-    char a[96], c[96];
-    for (int i = 0; i < size; ++i) {
-        const uint8_t* p = items + 0x20 + i * 24;
-        Il2cppStr(*(void* const*)p, a, sizeof a);
-        Il2cppStr(*(void* const*)(p + 0x10), c, sizeof c);
-        if (skipFixed && strncmp(c, "~fixed:", 7) == 0) continue;
-        if (!out.empty()) out += '|';
-        out += a; out += '='; out += c;
-    }
-    return size;
+    __builtin___clear_cache(
+        (char*)h.target,
+        (char*)h.target + 16
+    );
 }
 
-// List<T> or T[] -> pointer to element slots + count (List has a non-null array ptr at +0x10; a plain array has null bounds there)
-static const uint8_t* const* ListItems(const void* o, int& n) {
+static void RestoreOrig(Hook& h) {
+    memcpy(h.target, h.orig, 16);
+
+    __builtin___clear_cache(
+        (char*)h.target,
+        (char*)h.target + 16
+    );
+}
+
+// ------------------------------------------------------------
+// Scanner state
+// ------------------------------------------------------------
+
+static std::atomic<bool> g_scanDone{false};
+static std::atomic<long> g_scanProg{0};
+static std::atomic<long> g_scanTotal{0};
+static std::atomic<long> g_scanNext{0};
+
+// ------------------------------------------------------------
+// IL2CPP list helpers
+// ------------------------------------------------------------
+
+static const uint8_t* const* ListItems(
+    const void* o,
+    int& n
+) {
     n = 0;
+
     if (!o) return nullptr;
+
     const uint8_t* b = (const uint8_t*)o;
-    const uint8_t* first = *(const uint8_t* const*)(b + 0x10);
-    if (first) { n = *(const int32_t*)(b + 0x18); if (n < 0 || n > 5000) { n = 0; return nullptr; } return (const uint8_t* const*)(first + 0x20); }
+
+    const uint8_t* first =
+        *(const uint8_t* const*)(b + 0x10);
+
+    if (first) {
+        n = *(const int32_t*)(b + 0x18);
+
+        if (n < 0 || n > 5000) {
+            n = 0;
+            return nullptr;
+        }
+
+        return (const uint8_t* const*)(first + 0x20);
+    }
+
     uint64_t len = *(const uint64_t*)(b + 0x18);
+
     if (len > 5000) return nullptr;
+
     n = (int)len;
+
     return (const uint8_t* const*)(b + 0x20);
 }
+
 static void JoinStrs(const void* list, std::string& out) {
-    int n; auto it = ListItems(list, n); char t[96];
+    int n;
+
+    auto it = ListItems(list, n);
+
+    char t[96];
+
     out += '[';
-    for (int i = 0; i < n; ++i) { Il2cppStr(it[i], t, sizeof t); if (i) out += ','; out += t; }
+
+    for (int i = 0; i < n; ++i) {
+        Il2cppStr(it[i], t, sizeof t);
+
+        if (i) out += ',';
+
+        out += t;
+    }
+
     out += ']';
 }
 
-// Dump the item (bjk) and spot (bjl) definition lists the game passes in, so spot rules/tags can be read offline.
-static void DumpDefs(uint64_t c, uint64_t d) {
-    FILE* f = fopen("/sdcard/Download/gmm_defs_dump.txt", "w");
-    if (!f) { WriteLog("DEFS: cannot open dump file"); return; }
-    int n; char t[96], u[96]; std::string a, b, e;
-    auto items = ListItems((void*)c, n);
-    fprintf(f, "# ITEMS (bjk) count=%d : id zmg zmh zmi zmj zmk zml\n", n);
-    for (int i = 0; i < n; ++i) {
-        const uint8_t* o = items[i]; if (!o) continue;
-        Il2cppStr(*(void* const*)(o + 0x10), t, sizeof t);
-        Il2cppStr(*(void* const*)(o + 0x30), u, sizeof u);
-        fprintf(f, "%s zmg=%d zmh=%d zmi=%d zmj=%d zmk=%d zml=%s\n", t, *(const int32_t*)(o + 0x18), o[0x1C], *(const int32_t*)(o + 0x20), *(const int32_t*)(o + 0x24), o[0x28], u);
+// ------------------------------------------------------------
+// Serialize placements
+// ------------------------------------------------------------
+
+static int Serialize(
+    const void* bjm,
+    std::string& out,
+    bool skipFixed = false
+) {
+    out.clear();
+
+    if (!bjm) return -1;
+
+    const uint8_t* list =
+        *(const uint8_t* const*)(
+            (const uint8_t*)bjm + 0x20
+        );
+
+    if (!list) return -1;
+
+    const uint8_t* items =
+        *(const uint8_t* const*)(list + 0x10);
+
+    int32_t size =
+        *(const int32_t*)(list + 0x18);
+
+    if (!items || size < 0 || size > 5000)
+        return -1;
+
+    char a[96], c[96];
+
+    for (int i = 0; i < size; ++i) {
+        const uint8_t* p = items + 0x20 + i * 24;
+
+        Il2cppStr(
+            *(void* const*)p,
+            a,
+            sizeof a
+        );
+
+        Il2cppStr(
+            *(void* const*)(p + 0x10),
+            c,
+            sizeof c
+        );
+
+        if (skipFixed &&
+            (
+                strncmp(c, "~fixed:", 7) == 0 ||
+                (c[0] == 'P' &&
+                 c[1] >= '0' &&
+                 c[1] <= '9')
+            )) {
+            continue;
+        }
+
+        if (!out.empty())
+            out += '|';
+
+        out += a;
+        out += '=';
+
+        const char* readable = GetSpotName(c);
+
+        if (readable && strcmp(readable, c) != 0) {
+            out += readable;
+            out += '[';
+            out += c;
+            out += ']';
+        } else {
+            out += c;
+        }
     }
-    auto spots = ListItems((void*)d, n);
-    fprintf(f, "# SPOTS (bjl) count=%d : id zmn zmp zmq zmr zms   (zmo HashSet not decoded)\n", n);
-    for (int i = 0; i < n; ++i) {
-        const uint8_t* o = spots[i]; if (!o) continue;
-        Il2cppStr(*(void* const*)(o + 0x10), t, sizeof t);
-        a.clear(); JoinStrs(*(void* const*)(o + 0x28), a);
-        b.clear(); { int m; auto g = ListItems(*(void* const*)(o + 0x30), m); b += '['; for (int k = 0; k < m; ++k) { JoinStrs(g[k], b); } b += ']'; }
-        e.clear(); JoinStrs(*(void* const*)(o + 0x40), e);
-        fprintf(f, "%s zmn=%d zmp=%s zmq=%s zmr=%d zms=%s\n", t, o[0x18], a.c_str(), b.c_str(), o[0x38], e.c_str());
-    }
-    fclose(f);
-    WriteLog("DEFS dumped to /sdcard/Download/gmm_defs_dump.txt");
+
+    return size;
 }
 
+// ------------------------------------------------------------
+// Dump item and spot definitions
+// ------------------------------------------------------------
 
-// ---- spot map: id -> scene name, hierarchy path, world position (read from the live bju spawn points) ----
-struct V3 { float x, y, z; };
+static void DumpDefs(uint64_t c, uint64_t d) {
+    FILE* f = fopen(
+        "/sdcard/Download/gmm_defs_dump.txt",
+        "w"
+    );
+
+    if (!f) {
+        WriteLog("DEFS: cannot open dump file");
+        return;
+    }
+
+    int n;
+    char t[96], u[96];
+
+    std::string a, b, e;
+
+    auto items = ListItems((void*)c, n);
+
+    fprintf(
+        f,
+        "# ITEMS (bjk) count=%d : id zmg zmh zmi zmj zmk zml\n",
+        n
+    );
+
+    for (int i = 0; i < n; ++i) {
+        const uint8_t* o = items[i];
+
+        if (!o) continue;
+
+        Il2cppStr(
+            *(void* const*)(o + 0x10),
+            t, sizeof t
+        );
+
+        Il2cppStr(
+            *(void* const*)(o + 0x30),
+            u, sizeof u
+        );
+
+        fprintf(
+            f,
+            "%s zmg=%d zmh=%d zmi=%d zmj=%d zmk=%d zml=%s\n",
+            t,
+            *(const int32_t*)(o + 0x18),
+            o[0x1C],
+            *(const int32_t*)(o + 0x20),
+            *(const int32_t*)(o + 0x24),
+            o[0x28],
+            u
+        );
+    }
+
+    auto spots = ListItems((void*)d, n);
+
+    fprintf(
+        f,
+        "# SPOTS (bjl) count=%d : id zmn zmp zmq zmr zms\n",
+        n
+    );
+
+    for (int i = 0; i < n; ++i) {
+        const uint8_t* o = spots[i];
+
+        if (!o) continue;
+
+        Il2cppStr(
+            *(void* const*)(o + 0x10),
+            t, sizeof t
+        );
+
+        a.clear();
+        JoinStrs(*(void* const*)(o + 0x28), a);
+
+        b.clear();
+
+        {
+            int m;
+
+            auto g = ListItems(
+                *(void* const*)(o + 0x30),
+                m
+            );
+
+            b += '[';
+
+            for (int k = 0; k < m; ++k)
+                JoinStrs(g[k], b);
+
+            b += ']';
+        }
+
+        e.clear();
+        JoinStrs(*(void* const*)(o + 0x40), e);
+
+        fprintf(
+            f,
+            "%s zmn=%d zmp=%s zmq=%s zmr=%d zms=%s\n",
+            t,
+            o[0x18],
+            a.c_str(),
+            b.c_str(),
+            o[0x38],
+            e.c_str()
+        );
+    }
+
+    fclose(f);
+
+    WriteLog(
+        "DEFS dumped to /sdcard/Download/gmm_defs_dump.txt"
+    );
+}
+
+// ------------------------------------------------------------
+// Spot map
+// ------------------------------------------------------------
+
+struct V3 {
+    float x, y, z;
+};
+
 static std::string ObjName(void* o) {
     typedef void* (*fn_t)(void*, const void*);
+
     char buf[128];
-    void* str = ((fn_t)(g_bias + 0x5204090))(o, nullptr);      // UnityEngine.Object::get_name
+
+    void* str = ((fn_t)(
+        g_bias + 0x5204090
+    ))(o, nullptr);
+
     Il2cppStr(str, buf, sizeof buf);
+
     return buf;
 }
-static std::string PathOfTr(void* tr, void* (*get_parent)(void*, const void*)) {
+
+static std::string PathOfTr(
+    void* tr,
+    void* (*get_parent)(void*, const void*)
+) {
     std::string path = ObjName(tr);
+
     void* par = get_parent(tr, nullptr);
-    for (int d = 0; par && d < 8; ++d) { path = ObjName(par) + "/" + path; par = get_parent(par, nullptr); }
+
+    for (int d = 0; par && d < 8; ++d) {
+        path = ObjName(par) + "/" + path;
+        par = get_parent(par, nullptr);
+    }
+
     return path;
 }
+
 static void DumpSpotMap() {
     void* bjt = g_bjtThis.load();
-    if (!bjt || !g_bias) { WriteLog("SPOTMAP: no bjt instance captured"); return; }
+
+    if (!bjt || !g_bias) {
+        WriteLog("SPOTMAP: no bjt instance captured");
+        return;
+    }
+
     typedef void* (*fn_tr)(void*, const void*);
-    typedef V3    (*fn_pos)(void*, const void*);
-    fn_tr  get_transform = (fn_tr)(g_bias + 0x51FAA3C);        // Component::get_transform
-    fn_pos get_position  = (fn_pos)(g_bias + 0x520C7EC);       // Transform::get_position
-    fn_tr  get_parent    = (fn_tr)(g_bias + 0x520C714);        // Transform::get_parent
-    int n; auto pts = ListItems(*(void* const*)((const uint8_t*)bjt + 0x28), n);   // bjt.spawnPoints (List<bju>)
-    typedef void* (*fn_os)(V3, float, int, int, const void*);
-    fn_os overlap = (fn_os)(g_bias + 0x527FFEC);               // Physics.OverlapSphere(pos, radius, layerMask, queryTriggers)
-    FILE* f = fopen("/sdcard/Download/gmm_spots_map.txt", "w");
-    if (!f) { WriteLog("SPOTMAP: cannot open output"); return; }
-    FILE* nf = fopen("/sdcard/Download/gmm_spots_near.txt", "w");
-    if (nf) fprintf(nf, "# for each spot: the 10 closest colliders within 1.2m: distance | object name | full scene path\n");
-    fprintf(f, "# id | hierarchy path | x,y,z (world) | maxSize startsClosed puzzleReward extrasOnly\n");
+    typedef V3 (*fn_pos)(void*, const void*);
+
+    fn_tr get_transform =
+        (fn_tr)(g_bias + 0x51FAA3C);
+
+    fn_pos get_position =
+        (fn_pos)(g_bias + 0x520C7EC);
+
+    fn_tr get_parent =
+        (fn_tr)(g_bias + 0x520C714);
+
+    int n;
+
+    auto pts = ListItems(
+        *(void* const*)((const uint8_t*)bjt + 0x28),
+        n
+    );
+
+    typedef void* (*fn_os)(
+        V3, float, int, int, const void*
+    );
+
+    fn_os overlap =
+        (fn_os)(g_bias + 0x527FFEC);
+
+    FILE* f = fopen(
+        "/sdcard/Download/gmm_spots_map.txt",
+        "w"
+    );
+
+    if (!f) {
+        WriteLog("SPOTMAP: cannot open output");
+        return;
+    }
+
+    FILE* nf = fopen(
+        "/sdcard/Download/gmm_spots_near.txt",
+        "w"
+    );
+
+    if (nf) {
+        fprintf(
+            nf,
+            "# closest colliders within 1.2m\n"
+        );
+    }
+
+    fprintf(
+        f,
+        "# id | hierarchy path | x,y,z | maxSize startsClosed puzzleReward extrasOnly\n"
+    );
+
     int ok = 0;
+
     for (int i = 0; i < n; ++i) {
-        const uint8_t* o = pts[i]; if (!o) continue;
-        try {
-            char id[64]; Il2cppStr(*(void* const*)(o + 0x20), id, sizeof id);
-            void* tr = get_transform((void*)o, nullptr);
-            V3 pos = get_position(tr, nullptr);
-            std::string path = ObjName((void*)o);
-            void* par = get_parent(tr, nullptr);
-            for (int d = 0; par && d < 8; ++d) { path = ObjName(par) + "/" + path; par = get_parent(par, nullptr); }
-            fprintf(f, "%s | %s | %.2f,%.2f,%.2f | %d %d %d %d\n", id, path.c_str(), pos.x, pos.y, pos.z,
-                    *(const int32_t*)(o + 0x40), o[0x6A], o[0x68], o[0x69]);
-            ++ok;
-            if (nf) {
-                fprintf(nf, "%s @ %.2f,%.2f,%.2f\n", id, pos.x, pos.y, pos.z);
-                void* arr = overlap(pos, 1.2f, -1, 0, nullptr);
-                if (arr) {
-                    uint64_t len = *(const uint64_t*)((const uint8_t*)arr + 0x18);
-                    if (len > 200) len = 200;
-                    std::vector<std::pair<float, std::string>> es;
-                    for (uint64_t k = 0; k < len; ++k) {
-                        void* col = *(void* const*)((const uint8_t*)arr + 0x20 + k * 8);
-                        if (!col) continue;
-                        void* ctr = get_transform(col, nullptr);
-                        V3 cp = get_position(ctr, nullptr);
-                        float dd = sqrtf((cp.x - pos.x) * (cp.x - pos.x) + (cp.y - pos.y) * (cp.y - pos.y) + (cp.z - pos.z) * (cp.z - pos.z));
-                        es.push_back({dd, ObjName(col) + " | " + PathOfTr(ctr, get_parent)});
+        const uint8_t* o = pts[i];
+
+        if (!o) continue;
+
+        char id[64];
+
+        Il2cppStr(
+            *(void* const*)(o + 0x20),
+            id,
+            sizeof id
+        );
+
+        void* tr = get_transform((void*)o, nullptr);
+
+        V3 pos = get_position(tr, nullptr);
+
+        std::string path = ObjName((void*)o);
+
+        void* par = get_parent(tr, nullptr);
+
+        for (int d = 0; par && d < 8; ++d) {
+            path = ObjName(par) + "/" + path;
+            par = get_parent(par, nullptr);
+        }
+
+        fprintf(
+            f,
+            "%s | %s | %.2f,%.2f,%.2f | %d %d %d %d\n",
+            id,
+            path.c_str(),
+            pos.x, pos.y, pos.z,
+            *(const int32_t*)(o + 0x40),
+            o[0x6A],
+            o[0x68],
+            o[0x69]
+        );
+
+        ++ok;
+
+        if (nf) {
+            fprintf(
+                nf,
+                "%s @ %.2f,%.2f,%.2f\n",
+                id, pos.x, pos.y, pos.z
+            );
+
+            void* arr = overlap(
+                pos, 1.2f, -1, 0, nullptr
+            );
+
+            if (arr) {
+                uint64_t len = *(const uint64_t*)(
+                    (const uint8_t*)arr + 0x18
+                );
+
+                if (len > 200) len = 200;
+
+                std::vector<std::pair<float, std::string>> es;
+
+                for (uint64_t k = 0; k < len; ++k) {
+                    void* col = *(void* const*)(
+                        (const uint8_t*)arr + 0x20 + k * 8
+                    );
+
+                    if (!col) continue;
+
+                    void* ctr = get_transform(col, nullptr);
+
+                    V3 cp = get_position(ctr, nullptr);
+
+                    float dd = sqrtf(
+                        (cp.x - pos.x) * (cp.x - pos.x) +
+                        (cp.y - pos.y) * (cp.y - pos.y) +
+                        (cp.z - pos.z) * (cp.z - pos.z)
+                    );
+
+                    es.push_back({
+                        dd,
+                        ObjName(col) + " | " +
+                        PathOfTr(ctr, get_parent)
+                    });
+                }
+
+                std::sort(
+                    es.begin(),
+                    es.end(),
+                    [](const auto& a, const auto& b) {
+                        return a.first < b.first;
                     }
-                    std::sort(es.begin(), es.end(), [](const std::pair<float, std::string>& a, const std::pair<float, std::string>& b) { return a.first < b.first; });
-                    for (size_t k = 0; k < es.size() && k < 10; ++k) fprintf(nf, "   %.2f | %s\n", es[k].first, es[k].second.c_str());
+                );
+
+                for (size_t k = 0; k < es.size() && k < 10; ++k) {
+                    fprintf(
+                        nf,
+                        "   %.2f | %s\n",
+                        es[k].first,
+                        es[k].second.c_str()
+                    );
                 }
             }
-        } catch (...) { fprintf(f, "# spot %d: exception while reading\n", i); }
+        }
     }
+
     fclose(f);
+
     if (nf) fclose(nf);
-    WriteLog("SPOTMAP: wrote %d of %d spawn points to /sdcard/Download/gmm_spots_map.txt", ok, n);
+
+    WriteLog(
+        "SPOTMAP: wrote %d of %d spawn points",
+        ok, n
+    );
 }
 
-static void RunScan(Hook& h, uint64_t settings, uint64_t c, uint64_t d, uint64_t e, uint64_t method, uint64_t gameResult) {
-    fn6 fn = (fn6)h.target;   // patch is currently removed, so this is the real function
-    long start = 0, count = 50, budget = 30;
-    if (FILE* f = fopen("/sdcard/Download/gmm_scan.cfg", "r")) { fscanf(f, "%ld %ld %ld", &start, &count, &budget); fclose(f); }
-    if (start < 0) {
-        start = 0;
-        if (FILE* f = fopen("/sdcard/Download/gmm_scan_progress.txt", "r")) { fscanf(f, "%ld", &start); fclose(f); }
+// ------------------------------------------------------------
+// Scan runner
+// ------------------------------------------------------------
+
+static void RunScan(
+    Hook& h,
+    uint64_t settings,
+    uint64_t c,
+    uint64_t d,
+    uint64_t e,
+    uint64_t method,
+    uint64_t gameResult
+) {
+    fn6 fn = (fn6)h.target;
+
+    long start = 0;
+    long count = 50000;
+    long budget = 0;
+
+    if (FILE* f = fopen(
+        "/sdcard/Download/gmm_scan.cfg", "r"
+    )) {
+        fscanf(f, "%ld %ld %ld", &start, &count, &budget);
+        fclose(f);
     }
-    g_scanTotal = count;
-    remove("/sdcard/Download/gmm_scan.stop");   // a leftover stop file must not abort a fresh run
-    WriteLog("SCAN begin start=%ld count=%ld budget=%lds settings=0x%llx", start, count, budget, (unsigned long long)settings);
+
+    long endSeed;
+
+    if (start < 0) {
+        long targetTotal = count;
+
+        start = 0;
+
+        if (FILE* f = fopen(
+            "/sdcard/Download/gmm_scan_progress.txt", "r"
+        )) {
+            fscanf(f, "%ld", &start);
+            fclose(f);
+        }
+
+        if (start < 0) start = 0;
+        if (start > targetTotal) start = targetTotal;
+
+        endSeed = targetTotal;
+    } else {
+        endSeed = start + count;
+    }
+
+    if (endSeed < start)
+        endSeed = start;
+
+    long totalRemaining = endSeed - start;
+
+    g_scanTotal = endSeed;
+    g_scanProg = start;
+    g_scanNext = start;
+
+    remove("/sdcard/Download/gmm_scan.stop");
+
+    WriteLog(
+        "SCAN begin start=%ld end=%ld remaining=%ld budget=%lds settings=0x%llx",
+        start,
+        endSeed,
+        totalRemaining,
+        budget,
+        (unsigned long long)settings
+    );
+
     DumpDefs(c, d);
     DumpSpotMap();
 
-    // self-check: re-run the game's own seed and compare with what the game got
-    int32_t gameSeed = gameResult ? *(const int32_t*)((const uint8_t*)gameResult + 0x10) : 0;
+    // Self-check against the game's current result.
+    int32_t gameSeed = gameResult
+        ? *(const int32_t*)((const uint8_t*)gameResult + 0x10)
+        : 0;
+
     std::string ref, again1, again2;
+
     Serialize((void*)gameResult, ref);
-    uint64_t r1 = fn((uint64_t)(uint32_t)gameSeed, settings, c, d, e, method);
-    uint64_t r2 = fn((uint64_t)(uint32_t)gameSeed, settings, c, d, e, method);
-    Serialize((void*)r1, again1); Serialize((void*)r2, again2);
-    WriteLog("SELFCHECK seed=%d same_as_game=%d deterministic=%d len=%zu", gameSeed, (int)(ref == again1), (int)(again1 == again2), ref.size());
-    if (ref != again1) { WriteLog("SCAN aborted: re-running the game's seed does not reproduce its result"); return; }
+
+    uint64_t r1 = fn(
+        (uint64_t)(uint32_t)gameSeed,
+        settings, c, d, e, method
+    );
+
+    uint64_t r2 = fn(
+        (uint64_t)(uint32_t)gameSeed,
+        settings, c, d, e, method
+    );
+
+    Serialize((void*)r1, again1);
+    Serialize((void*)r2, again2);
+
+    WriteLog(
+        "SELFCHECK seed=%d same_as_game=%d deterministic=%d len=%zu",
+        gameSeed,
+        (int)(ref == again1),
+        (int)(again1 == again2),
+        ref.size()
+    );
+
+    if (ref != again1) {
+        WriteLog(
+            "SCAN aborted: re-running the game's seed does not reproduce its result"
+        );
+
+        ShowToast("Seed scan aborted: self-check failed.");
+        return;
+    }
 
     const long CHUNK = 50000;
-    FILE* out = nullptr; long curChunk = -1;
+
+    FILE* out = nullptr;
+    long curChunk = -1;
+
     double t0 = NowSec();
-    long done = 0, fail = 0, next = start;
+
+    long done = 0;
+    long fail = 0;
+    long next = start;
+
     bool stopped = false;
+    bool timeExpired = false;
+    bool openFailed = false;
+
     std::string s;
-    for (long i = 0; i < count; ++i) {
-        long seed = start + i;
+
+    for (long seed = start; seed < endSeed; ++seed) {
         long chunk = seed / CHUNK;
+
         if (chunk != curChunk) {
             if (out) fclose(out);
-            char path[128]; snprintf(path, sizeof path, "/sdcard/Download/gmm_e%d_d%d_seeds_%02ld.txt", (int)(settings & 0xFF), (int)(settings >> 32), chunk);
-            out = fopen(path, (seed % CHUNK == 0) ? "w" : "a");   // a fresh chunk start truncates, so re-runs never duplicate
-            curChunk = chunk;
-            if (!out) { WriteLog("SCAN aborted: cannot open %s", path); break; }
-        }
-        uint64_t r = fn((uint64_t)(uint32_t)seed, settings, c, d, e, method);
-        int n = Serialize((void*)r, s, true);
-        if (n < 0) ++fail; else fprintf(out, "%ld;%s\n", seed, s.c_str());
-        ++done; next = seed + 1; g_scanProg = done;
-        g_scanNext = next;
-        if ((done % 2000) == 0) {            // survive a crash / kill: save progress as we go
-            fflush(out);
-            if (FILE* pf = fopen("/sdcard/Download/gmm_scan_progress.txt", "w")) { fprintf(pf, "%ld\n", next); fclose(pf); }
-        }
-        if ((done & 63) == 0) {
-            if (NowSec() - t0 > budget) break;
-            if (access("/sdcard/Download/gmm_scan.stop", F_OK) == 0) { stopped = true; break; }
-        }
-    }
-    if (out) fclose(out);
-    double dt = NowSec() - t0;
-    if (FILE* f = fopen("/sdcard/Download/gmm_scan_progress.txt", "w")) { fprintf(f, "%ld\n", next); fclose(f); }
-    double ms = done ? dt * 1000.0 / done : 0.0;
-    WriteLog("SCAN end: %ld seeds in %.2fs (%.3f ms/seed), failed=%ld, stopped=%d, next=%ld", done, dt, ms, fail, (int)stopped, next);
-    WriteLog("ESTIMATE: 1,000,000 seeds ~ %.1f minutes at this speed", ms * 1e6 / 1000.0 / 60.0);
-}
 
-static uint64_t Dispatch(int i, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
-    Hook& h = g_hooks[i];
-    int n = ++h.hits;
-    if (std::strcmp(h.name, "bjt::opj") == 0) g_bjtThis = (void*)a0;   // the bjt instance owns the spawn point list
-    if (h.busy.exchange(true)) {            // re-entrant / concurrent: just call through unpatched
-        RestoreOrig(h);
-        uint64_t r = ((fn6)h.target)(a0, a1, a2, a3, a4, a5);
-        ApplyPatch(h);
-        return r;
-    }
-    bool log = n <= 20;
-    if (log) {
-        if (h.isStatic)
-            WriteLog("HIT %s #%d seed=%d settings=0x%llx extras=%d diff=%d c=%p d=%p e=%d method=%p",
-                     h.name, n, (int32_t)a0, (unsigned long long)a1, (int)(a1 & 0xFF), (int32_t)(a1 >> 32),
-                     (void*)a2, (void*)a3, (int32_t)a4, (void*)a5);
-        else
-            WriteLog("HIT %s #%d this=%p seed=%d settings=0x%llx extras=%d diff=%d method=%p",
-                     h.name, n, (void*)a0, (int32_t)a1, (unsigned long long)a2, (int)(a2 & 0xFF), (int32_t)(a2 >> 32), (void*)a3);
-    }
-    if (h.isStatic) {
-        g_lastIListC = (void*)a2; g_lastIListD = (void*)a3; g_lastMethodInfo = (void*)a5;
-    }
-    RestoreOrig(h);
-    uint64_t r = ((fn6)h.target)(a0, a1, a2, a3, a4, a5);
-    if (h.isStatic && std::strcmp(h.name, "bjq::oof") == 0 && !g_scanDone.exchange(true))
-        RunScan(h, a1, a2, a3, a4, a5, r);
-    ApplyPatch(h);
-    if (log) {
-        if (h.isStatic) {
-            if (n <= 2) DumpBjm((void*)r, 60);
-            else WriteLog("  %s returned bjm=%p", h.name, (void*)r);
+            char path[128];
+
+            snprintf(
+                path,
+                sizeof path,
+                "/sdcard/Download/gmm_e%d_d%d_seeds_%02ld.txt",
+                (int)(settings & 0xFF),
+                (int)(settings >> 32),
+                chunk
+            );
+
+            out = fopen(
+                path,
+                (seed % CHUNK == 0) ? "w" : "a"
+            );
+
+            curChunk = chunk;
+
+            if (!out) {
+                WriteLog(
+                    "SCAN aborted: cannot open %s",
+                    path
+                );
+
+                openFailed = true;
+                break;
+            }
+        }
+
+        uint64_t r = fn(
+            (uint64_t)(uint32_t)seed,
+            settings, c, d, e, method
+        );
+
+        int n = Serialize(
+            (void*)r,
+            s,
+            false
+        );
+
+        if (n < 0) {
+            ++fail;
         } else {
-            WriteLog("  %s returned=%d", h.name, (int)(r & 0xFF));
-            if (a0 && std::strcmp(h.name, "bjt::Start") != 0) {
-                const void* bjm = *(void* const*)((const uint8_t*)a0 + 0x68);
-                if (n <= 2) DumpBjm(bjm, 60);
+            fprintf(
+                out,
+                "%ld;%s\n",
+                seed,
+                s.c_str()
+            );
+        }
+
+        ++done;
+
+        next = seed + 1;
+
+        g_scanProg = next;
+        g_scanNext = next;
+
+        if ((done % 2000) == 0) {
+            if (out) fflush(out);
+
+            if (FILE* pf = fopen(
+                "/sdcard/Download/gmm_scan_progress.txt",
+                "w"
+            )) {
+                fprintf(pf, "%ld\n", next);
+                fclose(pf);
+            }
+        }
+
+        if ((done & 63) == 0) {
+            if (budget > 0 && NowSec() - t0 > budget) {
+                timeExpired = true;
+                break;
+            }
+
+            if (access(
+                "/sdcard/Download/gmm_scan.stop",
+                F_OK
+            ) == 0) {
+                stopped = true;
+                break;
             }
         }
     }
+
+    if (out) {
+        fflush(out);
+        fclose(out);
+    }
+
+    double dt = NowSec() - t0;
+
+    if (FILE* f = fopen(
+        "/sdcard/Download/gmm_scan_progress.txt",
+        "w"
+    )) {
+        fprintf(f, "%ld\n", next);
+        fclose(f);
+    }
+
+    double ms = done
+        ? dt * 1000.0 / done
+        : 0.0;
+
+    WriteLog(
+        "SCAN end: %ld seeds in %.2fs (%.3f ms/seed), failed=%ld, stopped=%d, next=%ld",
+        done, dt, ms, fail, (int)stopped, next
+    );
+
+    if (ms > 0) {
+        WriteLog(
+            "ESTIMATE: 1,000,000 seeds ~ %.1f minutes at this speed",
+            ms * 1e6 / 1000.0 / 60.0
+        );
+    }
+
+    char notification[192];
+
+    if (next >= endSeed &&
+        !stopped &&
+        !timeExpired &&
+        !openFailed) {
+
+        snprintf(
+            notification,
+            sizeof notification,
+            "Seed scan complete! %ld seeds processed.",
+            done
+        );
+    } else {
+        snprintf(
+            notification,
+            sizeof notification,
+            "Seed scan paused: %ld/%ld processed. Check progress.",
+            next - start,
+            totalRemaining
+        );
+    }
+
+    WriteLog("%s", notification);
+    ShowToast(notification);
+}
+
+// ------------------------------------------------------------
+// Hook dispatch
+// ------------------------------------------------------------
+
+static uint64_t Dispatch(
+    int i,
+    uint64_t a0,
+    uint64_t a1,
+    uint64_t a2,
+    uint64_t a3,
+    uint64_t a4,
+    uint64_t a5
+) {
+    Hook& h = g_hooks[i];
+
+    int n = ++h.hits;
+
+    if (strcmp(h.name, "bjt::opj") == 0)
+        g_bjtThis = (void*)a0;
+
+    if (h.busy.exchange(true)) {
+        RestoreOrig(h);
+
+        uint64_t r = ((fn6)h.target)(
+            a0, a1, a2, a3, a4, a5
+        );
+
+        ApplyPatch(h);
+
+        return r;
+    }
+
+    bool log = n <= 20;
+
+    if (log) {
+        if (h.isStatic) {
+            WriteLog(
+                "HIT %s #%d seed=%d settings=0x%llx extras=%d diff=%d c=%p d=%p e=%d method=%p",
+                h.name,
+                n,
+                (int32_t)a0,
+                (unsigned long long)a1,
+                (int)(a1 & 0xFF),
+                (int32_t)(a1 >> 32),
+                (void*)a2,
+                (void*)a3,
+                (int32_t)a4,
+                (void*)a5
+            );
+        } else {
+            WriteLog(
+                "HIT %s #%d this=%p seed=%d settings=0x%llx extras=%d diff=%d method=%p",
+                h.name,
+                n,
+                (void*)a0,
+                (int32_t)a1,
+                (unsigned long long)a2,
+                (int)(a2 & 0xFF),
+                (int32_t)(a2 >> 32),
+                (void*)a3
+            );
+        }
+    }
+
+    if (h.isStatic) {
+        g_lastIListC = (void*)a2;
+        g_lastIListD = (void*)a3;
+        g_lastMethodInfo = (void*)a5;
+    }
+
+    RestoreOrig(h);
+
+    uint64_t r = ((fn6)h.target)(
+        a0, a1, a2, a3, a4, a5
+    );
+
+    if (h.isStatic &&
+        strcmp(h.name, "bjq::oof") == 0 &&
+        !g_scanDone.exchange(true)) {
+
+        RunScan(
+            h,
+            a1,
+            a2,
+            a3,
+            a4,
+            a5,
+            r
+        );
+    }
+
+    ApplyPatch(h);
+
+    if (log) {
+        if (h.isStatic) {
+            if (n <= 2)
+                DumpBjm((void*)r, 60);
+            else
+                WriteLog(
+                    "  %s returned bjm=%p",
+                    h.name, (void*)r
+                );
+        } else {
+            WriteLog(
+                "  %s returned=%d",
+                h.name,
+                (int)(r & 0xFF)
+            );
+
+            if (a0 &&
+                strcmp(h.name, "bjt::Start") != 0) {
+
+                const void* bjm = *(void* const*)(
+                    (const uint8_t*)a0 + 0x68
+                );
+
+                if (n <= 2)
+                    DumpBjm(bjm, 60);
+            }
+        }
+    }
+
     h.busy.store(false);
+
     return r;
 }
 
 template <int I>
-static uint64_t Thunk(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
-    return Dispatch(I, a0, a1, a2, a3, a4, a5);
+static uint64_t Thunk(
+    uint64_t a0,
+    uint64_t a1,
+    uint64_t a2,
+    uint64_t a3,
+    uint64_t a4,
+    uint64_t a5
+) {
+    return Dispatch(
+        I, a0, a1, a2, a3, a4, a5
+    );
 }
+
 static void* g_thunks[] = {
-    (void*)Thunk<0>, (void*)Thunk<1>, (void*)Thunk<2>, (void*)Thunk<3>, (void*)Thunk<4>,
-    (void*)Thunk<5>, (void*)Thunk<6>, (void*)Thunk<7>, (void*)Thunk<8>, (void*)Thunk<9>,
+    (void*)Thunk<0>,
+    (void*)Thunk<1>,
+    (void*)Thunk<2>,
+    (void*)Thunk<3>,
+    (void*)Thunk<4>,
+    (void*)Thunk<5>,
+    (void*)Thunk<6>,
+    (void*)Thunk<7>,
+    (void*)Thunk<8>,
+    (void*)Thunk<9>
 };
 
-static bool InstallHook(Hook& h, void* thunk, uintptr_t bias) {
-    h.target = reinterpret_cast<uint8_t*>(bias + h.rva);
+// ------------------------------------------------------------
+// Hook installation
+// ------------------------------------------------------------
+
+static bool InstallHook(
+    Hook& h,
+    void* thunk,
+    uintptr_t bias
+) {
+    h.target = reinterpret_cast<uint8_t*>(
+        bias + h.rva
+    );
+
     memcpy(h.orig, h.target, 16);
-    uintptr_t start = reinterpret_cast<uintptr_t>(h.target) & ~0xFFFULL;
-    uintptr_t end = (reinterpret_cast<uintptr_t>(h.target) + 16 + 0xFFF) & ~0xFFFULL;
-    if (mprotect(reinterpret_cast<void*>(start), end - start, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
-        WriteLog("ERROR mprotect failed for %s at %p", h.name, h.target);
+
+    uintptr_t start =
+        reinterpret_cast<uintptr_t>(h.target) & ~0xFFFULL;
+
+    uintptr_t end =
+        (reinterpret_cast<uintptr_t>(h.target) + 16 + 0xFFF)
+        & ~0xFFFULL;
+
+    if (mprotect(
+        reinterpret_cast<void*>(start),
+        end - start,
+        PROT_READ | PROT_WRITE | PROT_EXEC
+    ) != 0) {
+        WriteLog(
+            "ERROR mprotect failed for %s at %p",
+            h.name, h.target
+        );
+
         return false;
     }
-    uint32_t* code = reinterpret_cast<uint32_t*>(h.patch);
-    code[0] = 0x58000050;   // LDR X16, #8
-    code[1] = 0xD61F0200;   // BR  X16
-    *reinterpret_cast<uint64_t*>(&code[2]) = reinterpret_cast<uint64_t>(thunk);
+
+    uint32_t* code =
+        reinterpret_cast<uint32_t*>(h.patch);
+
+    code[0] = 0x58000050;
+    code[1] = 0xD61F0200;
+
+    *reinterpret_cast<uint64_t*>(&code[2]) =
+        reinterpret_cast<uint64_t>(thunk);
+
     ApplyPatch(h);
-    // verify the patch actually landed
-    bool ok = memcmp(h.target, h.patch, 16) == 0;
-    uint32_t* o = reinterpret_cast<uint32_t*>(h.orig);
-    WriteLog("%s @%p orig=[%08x %08x %08x %08x] patch_verified=%d", h.name, h.target, o[0], o[1], o[2], o[3], (int)ok);
+
+    bool ok = memcmp(
+        h.target,
+        h.patch,
+        16
+    ) == 0;
+
+    uint32_t* o =
+        reinterpret_cast<uint32_t*>(h.orig);
+
+    WriteLog(
+        "%s @%p orig=[%08x %08x %08x %08x] patch_verified=%d",
+        h.name,
+        h.target,
+        o[0], o[1], o[2], o[3],
+        (int)ok
+    );
+
     return ok;
 }
 
-// ---- load bias ----
-static int PhdrCallback(struct dl_phdr_info* info, size_t, void* data) {
-    if (info->dlpi_name && strstr(info->dlpi_name, "libil2cpp.so")) {
-        *reinterpret_cast<uintptr_t*>(data) = static_cast<uintptr_t>(info->dlpi_addr);
+// ------------------------------------------------------------
+// libil2cpp load bias
+// ------------------------------------------------------------
+
+static int PhdrCallback(
+    struct dl_phdr_info* info,
+    size_t,
+    void* data
+) {
+    if (info->dlpi_name &&
+        strstr(info->dlpi_name, "libil2cpp.so")) {
+
+        *reinterpret_cast<uintptr_t*>(data) =
+            static_cast<uintptr_t>(info->dlpi_addr);
+
         return 1;
     }
+
     return 0;
 }
+
+// ------------------------------------------------------------
+// Heartbeat
+// ------------------------------------------------------------
 
 static void* Heartbeat(void*) {
     for (;;) {
         sleep(5);
-        char buf[640]; int n = 0;
-        n += snprintf(buf + n, sizeof buf - n, "alive:");
-        for (int k = 0; k < NHOOKS; ++k) n += snprintf(buf + n, sizeof buf - n, " %s=%d", g_hooks[k].name, g_hooks[k].hits.load());
-        n += snprintf(buf + n, sizeof buf - n, " scan=%ld/%ld done=%d next=%ld", g_scanProg.load(), g_scanTotal.load(), (int)g_scanDone.load(), g_scanNext.load());
+
+        char buf[640];
+        int n = 0;
+
+        n += snprintf(
+            buf + n,
+            sizeof(buf) - n,
+            "alive:"
+        );
+
+        for (int k = 0; k < NHOOKS; ++k) {
+            n += snprintf(
+                buf + n,
+                sizeof(buf) - n,
+                " %s=%d",
+                g_hooks[k].name,
+                g_hooks[k].hits.load()
+            );
+        }
+
+        n += snprintf(
+            buf + n,
+            sizeof(buf) - n,
+            " scan=%ld/%ld done=%d next=%ld",
+            g_scanProg.load(),
+            g_scanTotal.load(),
+            (int)g_scanDone.load(),
+            g_scanNext.load()
+        );
+
         WriteLog("%s", buf);
     }
+
     return nullptr;
 }
+
+// ------------------------------------------------------------
+// Initialization thread
+// ------------------------------------------------------------
 
 static void* InitThread(void*) {
-    WriteLog("InitThread running (pid=%d)", getpid());
+    WriteLog(
+        "InitThread running (pid=%d)",
+        getpid()
+    );
+
     uintptr_t bias = 0;
+
     for (int i = 0; i < 300 && bias == 0; ++i) {
-        dl_iterate_phdr(PhdrCallback, &bias);
-        if (!bias) usleep(100000);
+        dl_iterate_phdr(
+            PhdrCallback,
+            &bias
+        );
+
+        if (!bias)
+            usleep(100000);
     }
-    if (!bias) { WriteLog("Timed out waiting for libil2cpp.so"); return nullptr; }
+
+    if (!bias) {
+        WriteLog(
+            "Timed out waiting for libil2cpp.so"
+        );
+
+        return nullptr;
+    }
+
     g_bias = bias;
-    WriteLog("libil2cpp loadBias=0x%lx", (unsigned long)bias);
+
+    WriteLog(
+        "libil2cpp loadBias=0x%lx",
+        (unsigned long)bias
+    );
 
     int okCount = 0;
-    for (int i = 0; i < NHOOKS; ++i) if (InstallHook(g_hooks[i], g_thunks[i], bias)) ++okCount;
-    WriteLog("hooks installed: %d / %d", okCount, NHOOKS);
 
-    pthread_t hb; pthread_create(&hb, nullptr, Heartbeat, nullptr);
+    for (int i = 0; i < NHOOKS; ++i) {
+        if (InstallHook(
+            g_hooks[i],
+            g_thunks[i],
+            bias
+        )) {
+            ++okCount;
+        }
+    }
+
+    WriteLog(
+        "hooks installed: %d / %d",
+        okCount,
+        NHOOKS
+    );
+
+    pthread_t hb;
+
+    pthread_create(
+        &hb,
+        nullptr,
+        Heartbeat,
+        nullptr
+    );
+
     return nullptr;
 }
 
-extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM*, void*) {
+// ------------------------------------------------------------
+// JNI entry
+// ------------------------------------------------------------
+
+extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(
+    JavaVM* vm,
+    void*
+) {
+    g_vm = vm;
     g_t0 = NowSec();
-    FILE* f = fopen(LOG_PATH, "w");           // truncate old log
+
+    JNIEnv* env = nullptr;
+
+    if (vm->GetEnv(
+        (void**)&env,
+        JNI_VERSION_1_6
+    ) == JNI_OK) {
+
+        jclass local = env->FindClass(
+            "com/unity3d/player/UnityPlayer"
+        );
+
+        if (local) {
+            g_unityPlayerClass =
+                (jclass)env->NewGlobalRef(local);
+
+            env->DeleteLocalRef(local);
+        }
+
+        if (env->ExceptionCheck())
+            env->ExceptionClear();
+    }
+
+    FILE* f = fopen(LOG_PATH, "w");
+
     if (f) fclose(f);
-    WriteLog("=== JNI_OnLoad fired (v3 multi-hook) ===");
+
+    WriteLog(
+        "=== JNI_OnLoad fired (v4 named 50K scanner) ==="
+    );
+
     pthread_t pt;
-    int rc = pthread_create(&pt, nullptr, InitThread, nullptr);
-    if (rc != 0) WriteLog("pthread_create failed: %d", rc);
+
+    int rc = pthread_create(
+        &pt,
+        nullptr,
+        InitThread,
+        nullptr
+    );
+
+    if (rc != 0)
+        WriteLog(
+            "pthread_create failed: %d",
+            rc
+        );
+
     return JNI_VERSION_1_6;
 }
