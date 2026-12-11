@@ -141,6 +141,187 @@ static void ShowToast(const char* message) {
 }
 
 // ------------------------------------------------------------
+// Wake lock (keeps the screen on + CPU awake while scanning)
+// ------------------------------------------------------------
+
+static jobject g_wakeLock = nullptr;
+
+// 6 = SCREEN_DIM_WAKE_LOCK (screen stays on, dimmed: cooler, less battery)
+// 10 = SCREEN_BRIGHT_WAKE_LOCK (screen stays on at full brightness)
+// 1 = PARTIAL_WAKE_LOCK (CPU only, screen may turn off)
+static const jint WAKELOCK_LEVEL = 6;
+
+static bool GetEnvAttached(JNIEnv** env, bool* attached) {
+    *attached = false;
+
+    jint status = g_vm->GetEnv((void**)env, JNI_VERSION_1_6);
+
+    if (status == JNI_EDETACHED) {
+        if (g_vm->AttachCurrentThread(env, nullptr) != JNI_OK)
+            return false;
+
+        *attached = true;
+        return true;
+    }
+
+    return status == JNI_OK;
+}
+
+static void AcquireWakeLock(long timeoutMs) {
+    if (!g_vm || !g_unityPlayerClass) {
+        WriteLog("WAKELOCK: Java references unavailable");
+        return;
+    }
+
+    JNIEnv* env = nullptr;
+    bool attached = false;
+
+    if (!GetEnvAttached(&env, &attached)) {
+        WriteLog("WAKELOCK: could not get JNIEnv");
+        return;
+    }
+
+    jobject activity = nullptr;
+    jstring svcName = nullptr;
+    jobject pm = nullptr;
+    jstring tag = nullptr;
+    jobject wl = nullptr;
+    jclass actClass = nullptr;
+    jclass pmClass = nullptr;
+    jclass wlClass = nullptr;
+    bool ok = false;
+
+    jfieldID activityField = env->GetStaticFieldID(
+        g_unityPlayerClass,
+        "currentActivity",
+        "Landroid/app/Activity;"
+    );
+
+    if (activityField)
+        activity = env->GetStaticObjectField(
+            g_unityPlayerClass, activityField
+        );
+
+    if (activity) {
+        actClass = env->GetObjectClass(activity);
+
+        jmethodID getSvc = env->GetMethodID(
+            actClass,
+            "getSystemService",
+            "(Ljava/lang/String;)Ljava/lang/Object;"
+        );
+
+        if (getSvc) {
+            svcName = env->NewStringUTF("power");
+            pm = env->CallObjectMethod(activity, getSvc, svcName);
+        }
+    }
+
+    if (pm) {
+        pmClass = env->FindClass("android/os/PowerManager");
+
+        jmethodID newWl = pmClass
+            ? env->GetMethodID(
+                pmClass,
+                "newWakeLock",
+                "(ILjava/lang/String;)Landroid/os/PowerManager$WakeLock;"
+              )
+            : nullptr;
+
+        if (newWl) {
+            tag = env->NewStringUTF("seedfinder:scan");
+            wl = env->CallObjectMethod(pm, newWl, WAKELOCK_LEVEL, tag);
+        }
+    }
+
+    if (wl && !env->ExceptionCheck()) {
+        wlClass = env->GetObjectClass(wl);
+
+        jmethodID setRef = env->GetMethodID(
+            wlClass, "setReferenceCounted", "(Z)V"
+        );
+
+        jmethodID acquire = env->GetMethodID(
+            wlClass, "acquire", "(J)V"
+        );
+
+        if (setRef && acquire) {
+            env->CallVoidMethod(wl, setRef, JNI_FALSE);
+            env->CallVoidMethod(wl, acquire, (jlong)timeoutMs);
+
+            if (!env->ExceptionCheck()) {
+                if (g_wakeLock) env->DeleteGlobalRef(g_wakeLock);
+
+                g_wakeLock = env->NewGlobalRef(wl);
+                ok = true;
+            }
+        }
+    }
+
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+        ok = false;
+    }
+
+    WriteLog(
+        ok ? "WAKELOCK: acquired (level=%d, timeout=%ldms)"
+           : "WAKELOCK: FAILED to acquire (permission missing?)",
+        (int)WAKELOCK_LEVEL,
+        timeoutMs
+    );
+
+    if (wlClass) env->DeleteLocalRef(wlClass);
+    if (wl) env->DeleteLocalRef(wl);
+    if (tag) env->DeleteLocalRef(tag);
+    if (pmClass) env->DeleteLocalRef(pmClass);
+    if (pm) env->DeleteLocalRef(pm);
+    if (svcName) env->DeleteLocalRef(svcName);
+    if (actClass) env->DeleteLocalRef(actClass);
+    if (activity) env->DeleteLocalRef(activity);
+
+    if (attached)
+        g_vm->DetachCurrentThread();
+}
+
+static void ReleaseWakeLock() {
+    if (!g_vm || !g_wakeLock)
+        return;
+
+    JNIEnv* env = nullptr;
+    bool attached = false;
+
+    if (!GetEnvAttached(&env, &attached)) {
+        WriteLog("WAKELOCK: release could not get JNIEnv");
+        return;
+    }
+
+    jclass wlClass = env->GetObjectClass(g_wakeLock);
+
+    jmethodID release = wlClass
+        ? env->GetMethodID(wlClass, "release", "()V")
+        : nullptr;
+
+    if (release)
+        env->CallVoidMethod(g_wakeLock, release);
+
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+    }
+
+    if (wlClass) env->DeleteLocalRef(wlClass);
+
+    env->DeleteGlobalRef(g_wakeLock);
+    g_wakeLock = nullptr;
+
+    WriteLog("WAKELOCK: released");
+
+    if (attached)
+        g_vm->DetachCurrentThread();
+}
+
+// ------------------------------------------------------------
 // IL2CPP string helper
 // ------------------------------------------------------------
 
@@ -884,15 +1065,26 @@ static void RunScan(
 ) {
     fn6 fn = (fn6)h.target;
 
-    long start = 0;
-    long count = 50000;
+    // Defaults: scan seeds 50,000 to 999,999 (change here if needed).
+    // gmm_scan.cfg ("start count budgetSeconds") overrides these.
+    long start = 50000;
+    long count = 950000;
     long budget = 0;
 
     if (FILE* f = fopen(
         "/sdcard/Download/gmm_scan.cfg", "r"
     )) {
-        fscanf(f, "%ld %ld %ld", &start, &count, &budget);
+        int got = fscanf(f, "%ld %ld %ld", &start, &count, &budget);
         fclose(f);
+
+        WriteLog(
+            "CFG: parsed %d values: start=%ld count=%ld budget=%ld",
+            got, start, count, budget
+        );
+    } else {
+        WriteLog(
+            "CFG: gmm_scan.cfg not found or unreadable, using defaults"
+        );
     }
 
     long endSeed;
@@ -980,6 +1172,10 @@ static void RunScan(
     }
 
     const long CHUNK = 50000;
+
+    // Keep the screen on and the CPU awake for the whole scan
+    // (auto-releases after 6 hours as a safety net).
+    AcquireWakeLock(6L * 60L * 60L * 1000L);
 
     // Progress toast: "part X/Y - N%", refreshed every 15%.
     const long totalParts = (endSeed + CHUNK - 1) / CHUNK;
@@ -1118,6 +1314,8 @@ static void RunScan(
         fflush(out);
         fclose(out);
     }
+
+    ReleaseWakeLock();
 
     double dt = NowSec() - t0;
 
@@ -1561,7 +1759,7 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(
     if (f) fclose(f);
 
     WriteLog(
-        "=== JNI_OnLoad fired (v5 named 50K scanner + progress toast) ==="
+        "=== JNI_OnLoad fired (v6 named 50K scanner + progress toast + wakelock) ==="
     );
 
     pthread_t pt;
