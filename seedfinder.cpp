@@ -1,4 +1,3 @@
-
 #include <jni.h>
 #include <sys/mman.h>
 #include <link.h>
@@ -982,6 +981,10 @@ static void RunScan(
 
     const long CHUNK = 50000;
 
+    // Progress toast: "part X/Y - N%", refreshed every 15%.
+    const long totalParts = (endSeed + CHUNK - 1) / CHUNK;
+    int lastStep = -1;
+
     FILE* out = nullptr;
     long curChunk = -1;
 
@@ -1020,6 +1023,7 @@ static void RunScan(
             );
 
             curChunk = chunk;
+            lastStep = -1;
 
             if (!out) {
                 WriteLog(
@@ -1030,6 +1034,27 @@ static void RunScan(
                 openFailed = true;
                 break;
             }
+        }
+
+        // Progress toast every 15% of the current part.
+        int pct = (int)(((seed % CHUNK) * 100) / CHUNK);
+        int step = pct / 15;
+
+        if (step != lastStep) {
+            lastStep = step;
+
+            char msg[96];
+
+            snprintf(
+                msg,
+                sizeof msg,
+                "part %ld/%ld - %d%%",
+                chunk + 1,
+                totalParts,
+                pct
+            );
+
+            ShowToast(msg);
         }
 
         uint64_t r = fn(
@@ -1536,7 +1561,7 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(
     if (f) fclose(f);
 
     WriteLog(
-        "=== JNI_OnLoad fired (v4 named 50K scanner) ==="
+        "=== JNI_OnLoad fired (v5 named 50K scanner + progress toast) ==="
     );
 
     pthread_t pt;
