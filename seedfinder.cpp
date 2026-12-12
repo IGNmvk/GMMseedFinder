@@ -1053,6 +1053,80 @@ static void DumpSpotMap() {
 }
 
 // ------------------------------------------------------------
+// Dump-only generator capture (no seed scanning)
+// ------------------------------------------------------------
+
+static std::atomic<int> g_dumpCalls{0};
+static std::atomic<bool> g_dumpDefsDone{false};
+static const int MAX_GENERATOR_DUMPS = 128;
+static const char* GENERATOR_DUMP_PATH =
+    "/sdcard/Download/gmm_generator_trace.txt";
+
+static void DumpGeneratorCall(
+    int32_t seed,
+    uint64_t settings,
+    uint64_t c,
+    uint64_t d,
+    uint64_t e,
+    uint64_t method,
+    uint64_t result
+) {
+    const int callNo = ++g_dumpCalls;
+
+    if (callNo > MAX_GENERATOR_DUMPS) return;
+
+    // Definitions and Unity scene spot map are collected once, on the
+    // first generator call after the scene has initialized.
+    if (!g_dumpDefsDone.exchange(true)) {
+        DumpDefs(c, d);
+        DumpSpotMap();
+    }
+
+    std::string placements;
+    int placementCount = Serialize((const void*)result, placements, false);
+
+    FILE* f = fopen(GENERATOR_DUMP_PATH, "a");
+    if (!f) {
+        WriteLog("DUMP: cannot open %s", GENERATOR_DUMP_PATH);
+        return;
+    }
+
+    if (callNo == 1) {
+        fprintf(f,
+            "# GMM generator runtime capture\n"
+            "# ptr_size=%zu load_bias=0x%llx target_oof=0x%llx\n"
+            "# call seed settings extras difficulty c d e method result placement_count placements\n",
+            sizeof(void*),
+            (unsigned long long)g_bias,
+            (unsigned long long)(g_bias + 0x295CBEC)
+        );
+    }
+
+    fprintf(f,
+        "%d seed=%d settings=0x%016llx extras=%u difficulty=%d "
+        "c=%p d=%p e=0x%016llx method=%p result=%p count=%d placements=%s\n",
+        callNo,
+        seed,
+        (unsigned long long)settings,
+        (unsigned)(settings & 0xFF),
+        (int32_t)(settings >> 32),
+        (void*)c,
+        (void*)d,
+        (unsigned long long)e,
+        (void*)method,
+        (void*)result,
+        placementCount,
+        placementCount >= 0 ? placements.c_str() : "<serialize_failed>"
+    );
+
+    fflush(f);
+    fclose(f);
+
+    WriteLog("DUMP: captured generator call #%d seed=%d placements=%d",
+        callNo, seed, placementCount);
+}
+
+// ------------------------------------------------------------
 // Config file: /sdcard/Download/gmm_scan.cfg
 // ------------------------------------------------------------
 
@@ -1619,11 +1693,12 @@ static uint64_t Dispatch(
     );
 
     if (h.isStatic &&
-        strcmp(h.name, "bjq::oof") == 0 &&
-        !g_scanDone.exchange(true)) {
+        strcmp(h.name, "bjq::oof") == 0) {
 
-        RunScan(
-            h,
+        // Dump the game's real generator inputs and output. Do not start
+        // the old million-seed scanner; this build is capture-only.
+        DumpGeneratorCall(
+            (int32_t)a0,
             a1,
             a2,
             a3,
@@ -1931,7 +2006,7 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(
     if (f) fclose(f);
 
     WriteLog(
-        "=== JNI_OnLoad fired (v7 configurable scanner: cfg + progress toast + wakelock) ==="
+        "=== JNI_OnLoad fired (v8 dump-only generator capture) ==="
     );
 
     pthread_t pt;
