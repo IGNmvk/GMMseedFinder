@@ -13,6 +13,8 @@
 #include <vector>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cctype>
 
 static const char* LOG_PATH = "/sdcard/Download/seedfinder_diag.txt";
 static const char* LOG_PATH2 = "/data/local/tmp/seedfinder_diag.txt";
@@ -1051,6 +1053,192 @@ static void DumpSpotMap() {
 }
 
 // ------------------------------------------------------------
+// Config file: /sdcard/Download/gmm_scan.cfg
+// ------------------------------------------------------------
+
+struct ScanConfig {
+    long start = 0;       // first seed to scan
+    long count = 50000;   // how many seeds to scan
+    long chunk = 50000;   // seeds per output file
+    long budget = 0;      // stop after N seconds (0 = no limit)
+    long resume = 0;      // 1 = continue from gmm_scan_progress.txt
+    long wakelock = 1;    // 1 = keep screen on while scanning
+    long toastStep = 15;  // progress toast every N percent (0 = off)
+};
+
+static const char* CFG_PATH = "/sdcard/Download/gmm_scan.cfg";
+
+static void WriteDefaultCfg() {
+    FILE* f = fopen(CFG_PATH, "w");
+
+    if (!f) {
+        WriteLog("CFG: could not create %s", CFG_PATH);
+        return;
+    }
+
+    fputs(
+        "# GMM seed scanner settings\n"
+        "# Edit the numbers, save the file, then start the game.\n"
+        "# Lines starting with # are ignored.\n"
+        "\n"
+        "# First seed to scan.\n"
+        "start=0\n"
+        "\n"
+        "# How many seeds to scan (end seed = start + count).\n"
+        "count=50000\n"
+        "\n"
+        "# Seeds per output file (gmm_e1_d1_seeds_00.txt, _01, ...).\n"
+        "chunk=50000\n"
+        "\n"
+        "# 1 = continue from where the last scan stopped\n"
+        "# (reads gmm_scan_progress.txt, still ends at start + count).\n"
+        "resume=0\n"
+        "\n"
+        "# Stop after this many seconds (0 = no limit).\n"
+        "budget=0\n"
+        "\n"
+        "# 1 = keep the screen on while scanning, 0 = off.\n"
+        "wakelock=1\n"
+        "\n"
+        "# Show a progress toast every N percent of a file (0 = no toasts).\n"
+        "toast_step=15\n"
+        "\n"
+        "# To stop a running scan early, create an empty file named\n"
+        "# gmm_scan.stop in the same folder.\n",
+        f
+    );
+
+    fclose(f);
+}
+
+static std::string TrimStr(const std::string& in) {
+    size_t a = 0, b = in.size();
+
+    while (a < b && isspace((unsigned char)in[a])) ++a;
+    while (b > a && isspace((unsigned char)in[b - 1])) --b;
+
+    return in.substr(a, b - a);
+}
+
+static ScanConfig LoadConfig() {
+    ScanConfig cfg;
+
+    FILE* f = fopen(CFG_PATH, "r");
+
+    if (!f) {
+        WriteLog(
+            "CFG: %s not found, creating a template with defaults",
+            CFG_PATH
+        );
+
+        WriteDefaultCfg();
+        return cfg;
+    }
+
+    std::string text;
+    char buf[512];
+    size_t got;
+
+    while ((got = fread(buf, 1, sizeof buf, f)) > 0)
+        text.append(buf, got);
+
+    fclose(f);
+
+    // Strip a UTF-8 BOM if the editor added one.
+    if (text.size() >= 3 &&
+        (uint8_t)text[0] == 0xEF &&
+        (uint8_t)text[1] == 0xBB &&
+        (uint8_t)text[2] == 0xBF) {
+        text.erase(0, 3);
+    }
+
+    if (text.find('=') == std::string::npos) {
+        // Old format: "start count budget". A negative start meant resume.
+        long a = 0, b = 0, c = 0;
+
+        int n = sscanf(text.c_str(), "%ld %ld %ld", &a, &b, &c);
+
+        if (n >= 2) {
+            cfg.start = a;
+            cfg.count = b;
+
+            if (n >= 3) cfg.budget = c;
+
+            if (cfg.start < 0) {
+                cfg.start = 0;
+                cfg.resume = 1;
+            }
+
+            WriteLog("CFG: old format, parsed %d values", n);
+        } else {
+            WriteLog("CFG: could not read %s, using defaults", CFG_PATH);
+        }
+    } else {
+        size_t pos = 0;
+
+        while (pos < text.size()) {
+            size_t eol = text.find('\n', pos);
+
+            if (eol == std::string::npos) eol = text.size();
+
+            std::string line = text.substr(pos, eol - pos);
+
+            pos = eol + 1;
+
+            size_t hash = line.find('#');
+
+            if (hash != std::string::npos) line.erase(hash);
+
+            size_t eq = line.find('=');
+
+            if (eq == std::string::npos) continue;
+
+            std::string key = TrimStr(line.substr(0, eq));
+            std::string val = TrimStr(line.substr(eq + 1));
+
+            for (char& ch : key) ch = (char)tolower((unsigned char)ch);
+
+            char* endp = nullptr;
+            long v = strtol(val.c_str(), &endp, 10);
+
+            if (val.empty() || endp == val.c_str()) {
+                WriteLog(
+                    "CFG: bad value for '%s': '%s' (ignored)",
+                    key.c_str(), val.c_str()
+                );
+                continue;
+            }
+
+            if (key == "start") cfg.start = v;
+            else if (key == "count") cfg.count = v;
+            else if (key == "chunk") cfg.chunk = v;
+            else if (key == "budget") cfg.budget = v;
+            else if (key == "resume") cfg.resume = v;
+            else if (key == "wakelock") cfg.wakelock = v;
+            else if (key == "toast_step") cfg.toastStep = v;
+            else
+                WriteLog("CFG: unknown key '%s' (ignored)", key.c_str());
+        }
+    }
+
+    // Sanity limits.
+    if (cfg.start < 0) cfg.start = 0;
+    if (cfg.count < 0) cfg.count = 0;
+    if (cfg.chunk < 1) cfg.chunk = 50000;
+    if (cfg.budget < 0) cfg.budget = 0;
+    if (cfg.toastStep < 0) cfg.toastStep = 0;
+    if (cfg.toastStep > 100) cfg.toastStep = 100;
+
+    WriteLog(
+        "CFG: start=%ld count=%ld chunk=%ld budget=%ld resume=%ld wakelock=%ld toast_step=%ld",
+        cfg.start, cfg.count, cfg.chunk, cfg.budget,
+        cfg.resume, cfg.wakelock, cfg.toastStep
+    );
+
+    return cfg;
+}
+
+// ------------------------------------------------------------
 // Scan runner
 // ------------------------------------------------------------
 
@@ -1065,48 +1253,31 @@ static void RunScan(
 ) {
     fn6 fn = (fn6)h.target;
 
-    // Defaults: scan seeds 50,000 to 999,999 (change here if needed).
-    // gmm_scan.cfg ("start count budgetSeconds") overrides these.
-    long start = 50000;
-    long count = 950000;
-    long budget = 0;
+    ScanConfig cfg = LoadConfig();
 
-    if (FILE* f = fopen(
-        "/sdcard/Download/gmm_scan.cfg", "r"
-    )) {
-        int got = fscanf(f, "%ld %ld %ld", &start, &count, &budget);
-        fclose(f);
+    long start = cfg.start;
+    long count = cfg.count;
+    long budget = cfg.budget;
+    long endSeed = start + count;
 
-        WriteLog(
-            "CFG: parsed %d values: start=%ld count=%ld budget=%ld",
-            got, start, count, budget
-        );
-    } else {
-        WriteLog(
-            "CFG: gmm_scan.cfg not found or unreadable, using defaults"
-        );
-    }
-
-    long endSeed;
-
-    if (start < 0) {
-        long targetTotal = count;
-
-        start = 0;
+    if (cfg.resume) {
+        long saved = start;
 
         if (FILE* f = fopen(
             "/sdcard/Download/gmm_scan_progress.txt", "r"
         )) {
-            fscanf(f, "%ld", &start);
+            if (fscanf(f, "%ld", &saved) != 1)
+                saved = start;
+
             fclose(f);
         }
 
-        if (start < 0) start = 0;
-        if (start > targetTotal) start = targetTotal;
+        if (saved < start) saved = start;
+        if (saved > endSeed) saved = endSeed;
 
-        endSeed = targetTotal;
-    } else {
-        endSeed = start + count;
+        WriteLog("CFG: resume=1, continuing from seed %ld", saved);
+
+        start = saved;
     }
 
     if (endSeed < start)
@@ -1171,13 +1342,14 @@ static void RunScan(
         return;
     }
 
-    const long CHUNK = 50000;
+    const long CHUNK = cfg.chunk;
 
     // Keep the screen on and the CPU awake for the whole scan
     // (auto-releases after 6 hours as a safety net).
-    AcquireWakeLock(6L * 60L * 60L * 1000L);
+    if (cfg.wakelock)
+        AcquireWakeLock(6L * 60L * 60L * 1000L);
 
-    // Progress toast: "part X/Y - N%", refreshed every 15%.
+    // Progress toast: "part X/Y - N%", refreshed every toast_step percent.
     const long totalParts = (endSeed + CHUNK - 1) / CHUNK;
     int lastStep = -1;
 
@@ -1232,11 +1404,11 @@ static void RunScan(
             }
         }
 
-        // Progress toast every 15% of the current part.
+        // Progress toast every toast_step percent of the current part.
         int pct = (int)(((seed % CHUNK) * 100) / CHUNK);
-        int step = pct / 15;
+        int step = cfg.toastStep > 0 ? pct / (int)cfg.toastStep : -2;
 
-        if (step != lastStep) {
+        if (cfg.toastStep > 0 && step != lastStep) {
             lastStep = step;
 
             char msg[96];
@@ -1759,7 +1931,7 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(
     if (f) fclose(f);
 
     WriteLog(
-        "=== JNI_OnLoad fired (v6 named 50K scanner + progress toast + wakelock) ==="
+        "=== JNI_OnLoad fired (v7 configurable scanner: cfg + progress toast + wakelock) ==="
     );
 
     pthread_t pt;
