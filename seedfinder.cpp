@@ -1,5 +1,6 @@
 #include <jni.h>
 #include <sys/mman.h>
+#include <sys/uio.h>   // (not strictly needed, harmless)
 #include <link.h>
 #include <unistd.h>
 #include <pthread.h>
@@ -725,6 +726,103 @@ static int Serialize(
 // Dump item and spot definitions
 // ------------------------------------------------------------
 
+// ---- safe memory reads (a bad pointer returns false instead of crashing) ----
+static bool SafeRead(const void* p, void* out, size_t n) {
+    if (!p || n == 0 || n > 4096) return false;
+    int fd[2];
+    if (pipe(fd) != 0) return false;
+    bool ok = false;
+    ssize_t w = write(fd[1], p, n);          // EFAULT if p is unreadable
+    if (w == (ssize_t)n)
+        ok = read(fd[0], out, n) == (ssize_t)n;
+    close(fd[0]);
+    close(fd[1]);
+    return ok;
+}
+
+static bool SafeStr(const void* s, char* out, size_t cap) {
+    uint8_t hdr[0x14];
+    if (!SafeRead(s, hdr, sizeof hdr)) return false;
+    int32_t len = *(int32_t*)(hdr + 0x10);
+    if (len <= 0 || len > 120) return false;
+    uint16_t ch[128];
+    if (!SafeRead((const uint8_t*)s + 0x14, ch, (size_t)len * 2)) return false;
+    size_t n = 0;
+    for (int i = 0; i < len && n + 1 < cap; ++i) {
+        if (ch[i] < 32 || ch[i] > 126) return false;
+        out[n++] = (char)ch[i];
+    }
+    out[n] = 0;
+    return true;
+}
+
+// layout 0 = .NET-Core style HashSet: Entry[] at +0x18, 16-byte entries, value at +8
+// layout 1 = old Mono style HashSet: T[] slots at +0x20, 8-byte elements
+static void CollectSet(const void* hs, int layout, std::vector<std::string>& v) {
+    size_t off    = layout == 0 ? 0x18 : 0x20;
+    size_t stride = layout == 0 ? 16 : 8;
+    size_t valOff = layout == 0 ? 8 : 0;
+
+    uint64_t arr = 0;
+    if (!SafeRead((const uint8_t*)hs + off, &arr, 8) || !arr) return;
+
+    int64_t len = 0;
+    if (!SafeRead((const uint8_t*)arr + 0x18, &len, 8)) return;
+    if (len < 0 || len > 512) return;
+
+    for (int64_t i = 0; i < len; ++i) {
+        uint64_t vp = 0;
+        if (!SafeRead((const uint8_t*)arr + 0x20 + i * stride + valOff, &vp, 8)) break;
+        if (!vp) continue;
+        char t[128];
+        if (SafeStr((const void*)vp, t, sizeof t)) v.push_back(t);
+    }
+}
+
+static int g_rawLogged = 0;
+
+static void DumpHexLog(const char* label, const void* p, size_t n) {
+    uint8_t b[256];
+    if (n > sizeof b) n = sizeof b;
+    if (!SafeRead(p, b, n)) { WriteLog("RAW %s unreadable", label); return; }
+    char line[600]; int k = 0;
+    for (size_t i = 0; i < n && k < 580; ++i)
+        k += snprintf(line + k, sizeof line - k, "%02x", b[i]);
+    WriteLog("RAW %s: %s", label, line);
+}
+
+static void JoinSet(const void* hs, std::string& out) {
+    out.clear();
+    if (!hs) { out = "(null)"; return; }
+
+    std::vector<std::string> a, b;
+    CollectSet(hs, 0, a);
+    CollectSet(hs, 1, b);
+
+    const std::vector<std::string>& v = !a.empty() ? a : b;
+
+    if (v.empty()) {
+        out = "(unparsed)";
+        if (g_rawLogged < 3) {
+            ++g_rawLogged;
+            DumpHexLog("zmo set object", hs, 0x60);
+            uint64_t arr = 0;
+            if (SafeRead((const uint8_t*)hs + 0x18, &arr, 8) && arr)
+                DumpHexLog("zmo entries@0x18", (const void*)arr, 0x80);
+            if (SafeRead((const uint8_t*)hs + 0x20, &arr, 8) && arr)
+                DumpHexLog("zmo slots@0x20", (const void*)arr, 0x80);
+        }
+        return;
+    }
+
+    out = "[";
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (i) out += ',';
+        out += v[i];
+    }
+    out += ']';
+}
+
 static void DumpDefs(uint64_t c, uint64_t d) {
     FILE* f = fopen(
         "/sdcard/Download/gmm_defs_dump.txt",
@@ -742,7 +840,7 @@ static void DumpDefs(uint64_t c, uint64_t d) {
     int n;
     char t[96], u[96];
 
-    std::string a, b, e;
+    std::string a, b, e, z;
 
     auto items = ListItems((void*)c, n);
 
@@ -784,7 +882,7 @@ static void DumpDefs(uint64_t c, uint64_t d) {
 
     fprintf(
         f,
-        "# SPOTS (bjl) count=%d : id zmn zmp zmq zmr zms\n",
+        "# SPOTS (bjl) count=%d : id zmn zmo zmp zmq zmr zms\n",
         n
     );
 
@@ -822,11 +920,14 @@ static void DumpDefs(uint64_t c, uint64_t d) {
         e.clear();
         JoinStrs(*(void* const*)(o + 0x40), e);
 
+        JoinSet(*(void* const*)(o + 0x20), z);
+
         fprintf(
             f,
-            "%s zmn=%d zmp=%s zmq=%s zmr=%d zms=%s\n",
+            "%s zmn=%d zmo=%s zmp=%s zmq=%s zmr=%d zms=%s\n",
             t,
             o[0x18],
+            z.c_str(),
             a.c_str(),
             b.c_str(),
             o[0x38],
@@ -2068,7 +2169,7 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(
     if (f) fclose(f);
 
     WriteLog(
-        "=== JNI_OnLoad fired (v8: gmm_scan.txt config + code dump + skip_fixed) ==="
+        "=== JNI_OnLoad fired (v9: gmm_scan.txt config + code dump + skip_fixed + zmo dump) ==="
     );
 
     pthread_t pt;
