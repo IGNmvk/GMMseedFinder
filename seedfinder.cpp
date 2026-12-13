@@ -9,6 +9,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdarg>
+#include <cerrno>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -731,7 +732,10 @@ static void DumpDefs(uint64_t c, uint64_t d) {
     );
 
     if (!f) {
-        WriteLog("DEFS: cannot open dump file");
+        WriteLog(
+            "DEFS: cannot open dump file (errno=%d %s)",
+            errno, strerror(errno)
+        );
         return;
     }
 
@@ -838,6 +842,75 @@ static void DumpDefs(uint64_t c, uint64_t d) {
 }
 
 // ------------------------------------------------------------
+// Code dump: raw bytes of libil2cpp.so straight from memory.
+// Hooked functions are patched in RAM, so their original first
+// 16 bytes are put back into the copy before saving.
+// Output: <outPath> (raw bytes) + <outPath>.info.txt (addresses)
+// ------------------------------------------------------------
+
+static void DumpCode(const char* outPath, uintptr_t rva, size_t len) {
+    if (!g_bias) {
+        WriteLog("CODEDUMP: no load bias yet");
+        return;
+    }
+
+    std::vector<uint8_t> buf(len);
+
+    memcpy(buf.data(), (const void*)(g_bias + rva), len);
+
+    int restored = 0;
+
+    for (int i = 0; i < NHOOKS; ++i) {
+        uintptr_t r = g_hooks[i].rva;
+
+        if (r >= rva && r + 16 <= rva + len) {
+            memcpy(buf.data() + (r - rva), g_hooks[i].orig, 16);
+            ++restored;
+        }
+    }
+
+    FILE* f = fopen(outPath, "wb");
+
+    if (!f) {
+        WriteLog(
+            "CODEDUMP: cannot open %s (errno=%d %s)",
+            outPath, errno, strerror(errno)
+        );
+        return;
+    }
+
+    size_t wrote = fwrite(buf.data(), 1, buf.size(), f);
+
+    fclose(f);
+
+    std::string infoPath = std::string(outPath) + ".info.txt";
+
+    if (FILE* inf = fopen(infoPath.c_str(), "w")) {
+        fprintf(inf, "file=%s\n", outPath);
+        fprintf(inf, "start_rva=0x%lx\n", (unsigned long)rva);
+        fprintf(inf, "length=0x%lx\n", (unsigned long)len);
+        fprintf(inf, "load_bias=0x%lx\n", (unsigned long)g_bias);
+        fprintf(inf, "hook_prologues_restored=%d\n", restored);
+
+        for (int i = 0; i < NHOOKS; ++i) {
+            fprintf(
+                inf,
+                "hook %s rva=0x%lx\n",
+                g_hooks[i].name,
+                (unsigned long)g_hooks[i].rva
+            );
+        }
+
+        fclose(inf);
+    }
+
+    WriteLog(
+        "CODEDUMP: wrote %zu bytes to %s (rva=0x%lx, %d prologues restored)",
+        wrote, outPath, (unsigned long)rva, restored
+    );
+}
+
+// ------------------------------------------------------------
 // Spot map
 // ------------------------------------------------------------
 
@@ -915,7 +988,10 @@ static void DumpSpotMap() {
     );
 
     if (!f) {
-        WriteLog("SPOTMAP: cannot open output");
+        WriteLog(
+            "SPOTMAP: cannot open output (errno=%d %s)",
+            errno, strerror(errno)
+        );
         return;
     }
 
@@ -1053,81 +1129,8 @@ static void DumpSpotMap() {
 }
 
 // ------------------------------------------------------------
-// Dump-only generator capture (no seed scanning)
-// ------------------------------------------------------------
-
-static std::atomic<int> g_dumpCalls{0};
-static std::atomic<bool> g_dumpDefsDone{false};
-static const int MAX_GENERATOR_DUMPS = 128;
-static const char* GENERATOR_DUMP_PATH =
-    "/sdcard/Download/gmm_generator_trace.txt";
-
-static void DumpGeneratorCall(
-    int32_t seed,
-    uint64_t settings,
-    uint64_t c,
-    uint64_t d,
-    uint64_t e,
-    uint64_t method,
-    uint64_t result
-) {
-    const int callNo = ++g_dumpCalls;
-
-    if (callNo > MAX_GENERATOR_DUMPS) return;
-
-    // Definitions and Unity scene spot map are collected once, on the
-    // first generator call after the scene has initialized.
-    if (!g_dumpDefsDone.exchange(true)) {
-        DumpDefs(c, d);
-        DumpSpotMap();
-    }
-
-    std::string placements;
-    int placementCount = Serialize((const void*)result, placements, false);
-
-    FILE* f = fopen(GENERATOR_DUMP_PATH, "a");
-    if (!f) {
-        WriteLog("DUMP: cannot open %s", GENERATOR_DUMP_PATH);
-        return;
-    }
-
-    if (callNo == 1) {
-        fprintf(f,
-            "# GMM generator runtime capture\n"
-            "# ptr_size=%zu load_bias=0x%llx target_oof=0x%llx\n"
-            "# call seed settings extras difficulty c d e method result placement_count placements\n",
-            sizeof(void*),
-            (unsigned long long)g_bias,
-            (unsigned long long)(g_bias + 0x295CBEC)
-        );
-    }
-
-    fprintf(f,
-        "%d seed=%d settings=0x%016llx extras=%u difficulty=%d "
-        "c=%p d=%p e=0x%016llx method=%p result=%p count=%d placements=%s\n",
-        callNo,
-        seed,
-        (unsigned long long)settings,
-        (unsigned)(settings & 0xFF),
-        (int32_t)(settings >> 32),
-        (void*)c,
-        (void*)d,
-        (unsigned long long)e,
-        (void*)method,
-        (void*)result,
-        placementCount,
-        placementCount >= 0 ? placements.c_str() : "<serialize_failed>"
-    );
-
-    fflush(f);
-    fclose(f);
-
-    WriteLog("DUMP: captured generator call #%d seed=%d placements=%d",
-        callNo, seed, placementCount);
-}
-
-// ------------------------------------------------------------
-// Config file: /sdcard/Download/gmm_scan.cfg
+// Config file: gmm_scan.txt
+// Searched in this order; the first one that opens is used.
 // ------------------------------------------------------------
 
 struct ScanConfig {
@@ -1138,17 +1141,36 @@ struct ScanConfig {
     long resume = 0;      // 1 = continue from gmm_scan_progress.txt
     long wakelock = 1;    // 1 = keep screen on while scanning
     long toastStep = 15;  // progress toast every N percent (0 = off)
+    long skipFixed = 1;   // 1 = leave painting pieces / ~fixed spots out of the output
+    long dumpCode = 1;    // 1 = save raw code bytes + defs before scanning
 };
 
-static const char* CFG_PATH = "/sdcard/Download/gmm_scan.cfg";
+static const char* const CFG_PATHS[] = {
+    "/sdcard/Download/gmm_scan.txt",
+    "/data/local/tmp/gmm_scan.txt",
+    "/sdcard/gmm_scan.txt"
+};
+
+static const int NCFG_PATHS =
+    sizeof(CFG_PATHS) / sizeof(CFG_PATHS[0]);
 
 static void WriteDefaultCfg() {
-    FILE* f = fopen(CFG_PATH, "w");
+    FILE* f = nullptr;
 
-    if (!f) {
-        WriteLog("CFG: could not create %s", CFG_PATH);
-        return;
+    for (int i = 0; i < NCFG_PATHS && !f; ++i) {
+        f = fopen(CFG_PATHS[i], "w");
+
+        if (f) {
+            WriteLog("CFG: created template at %s", CFG_PATHS[i]);
+        } else {
+            WriteLog(
+                "CFG: could not create %s (errno=%d %s)",
+                CFG_PATHS[i], errno, strerror(errno)
+            );
+        }
     }
+
+    if (!f) return;
 
     fputs(
         "# GMM seed scanner settings\n"
@@ -1159,6 +1181,7 @@ static void WriteDefaultCfg() {
         "start=0\n"
         "\n"
         "# How many seeds to scan (end seed = start + count).\n"
+        "# Use 0 to only dump the code/defs and not scan anything.\n"
         "count=50000\n"
         "\n"
         "# Seeds per output file (gmm_e1_d1_seeds_00.txt, _01, ...).\n"
@@ -1176,6 +1199,13 @@ static void WriteDefaultCfg() {
         "\n"
         "# Show a progress toast every N percent of a file (0 = no toasts).\n"
         "toast_step=15\n"
+        "\n"
+        "# 1 = leave painting pieces (P01-P12) and ~fixed entries out of the output.\n"
+        "skip_fixed=1\n"
+        "\n"
+        "# 1 = save raw code bytes (gmm_code_2950000.bin) and the defs dump\n"
+        "# before scanning, for porting the generator to a PC.\n"
+        "dump_code=1\n"
         "\n"
         "# To stop a running scan early, create an empty file named\n"
         "# gmm_scan.stop in the same folder.\n",
@@ -1197,17 +1227,31 @@ static std::string TrimStr(const std::string& in) {
 static ScanConfig LoadConfig() {
     ScanConfig cfg;
 
-    FILE* f = fopen(CFG_PATH, "r");
+    FILE* f = nullptr;
+    const char* used = nullptr;
+
+    for (int i = 0; i < NCFG_PATHS; ++i) {
+        f = fopen(CFG_PATHS[i], "r");
+
+        if (f) {
+            used = CFG_PATHS[i];
+            break;
+        }
+
+        WriteLog(
+            "CFG: cannot open %s (errno=%d %s)",
+            CFG_PATHS[i], errno, strerror(errno)
+        );
+    }
 
     if (!f) {
-        WriteLog(
-            "CFG: %s not found, creating a template with defaults",
-            CFG_PATH
-        );
+        WriteLog("CFG: no config found, creating a template with defaults");
 
         WriteDefaultCfg();
         return cfg;
     }
+
+    WriteLog("CFG: reading %s", used);
 
     std::string text;
     char buf[512];
@@ -1245,7 +1289,7 @@ static ScanConfig LoadConfig() {
 
             WriteLog("CFG: old format, parsed %d values", n);
         } else {
-            WriteLog("CFG: could not read %s, using defaults", CFG_PATH);
+            WriteLog("CFG: could not read %s, using defaults", used);
         }
     } else {
         size_t pos = 0;
@@ -1290,6 +1334,8 @@ static ScanConfig LoadConfig() {
             else if (key == "resume") cfg.resume = v;
             else if (key == "wakelock") cfg.wakelock = v;
             else if (key == "toast_step") cfg.toastStep = v;
+            else if (key == "skip_fixed") cfg.skipFixed = v;
+            else if (key == "dump_code") cfg.dumpCode = v;
             else
                 WriteLog("CFG: unknown key '%s' (ignored)", key.c_str());
         }
@@ -1304,9 +1350,10 @@ static ScanConfig LoadConfig() {
     if (cfg.toastStep > 100) cfg.toastStep = 100;
 
     WriteLog(
-        "CFG: start=%ld count=%ld chunk=%ld budget=%ld resume=%ld wakelock=%ld toast_step=%ld",
+        "CFG: start=%ld count=%ld chunk=%ld budget=%ld resume=%ld wakelock=%ld toast_step=%ld skip_fixed=%ld dump_code=%ld",
         cfg.start, cfg.count, cfg.chunk, cfg.budget,
-        cfg.resume, cfg.wakelock, cfg.toastStep
+        cfg.resume, cfg.wakelock, cfg.toastStep,
+        cfg.skipFixed, cfg.dumpCode
     );
 
     return cfg;
@@ -1377,6 +1424,16 @@ static void RunScan(
     DumpDefs(c, d);
     DumpSpotMap();
 
+    if (cfg.dumpCode) {
+        DumpCode(
+            "/sdcard/Download/gmm_code_2950000.bin",
+            0x2950000,
+            0x32000
+        );
+
+        ShowToast("Code dump saved to Download folder.");
+    }
+
     // Self-check against the game's current result.
     int32_t gameSeed = gameResult
         ? *(const int32_t*)((const uint8_t*)gameResult + 0x10)
@@ -1413,6 +1470,12 @@ static void RunScan(
         );
 
         ShowToast("Seed scan aborted: self-check failed.");
+        return;
+    }
+
+    if (count == 0) {
+        WriteLog("SCAN skipped: count=0 (dump only)");
+        ShowToast("Dump finished (count=0, no scan).");
         return;
     }
 
@@ -1469,8 +1532,8 @@ static void RunScan(
 
             if (!out) {
                 WriteLog(
-                    "SCAN aborted: cannot open %s",
-                    path
+                    "SCAN aborted: cannot open %s (errno=%d %s)",
+                    path, errno, strerror(errno)
                 );
 
                 openFailed = true;
@@ -1507,7 +1570,7 @@ static void RunScan(
         int n = Serialize(
             (void*)r,
             s,
-            false
+            cfg.skipFixed != 0
         );
 
         if (n < 0) {
@@ -1693,12 +1756,11 @@ static uint64_t Dispatch(
     );
 
     if (h.isStatic &&
-        strcmp(h.name, "bjq::oof") == 0) {
+        strcmp(h.name, "bjq::oof") == 0 &&
+        !g_scanDone.exchange(true)) {
 
-        // Dump the game's real generator inputs and output. Do not start
-        // the old million-seed scanner; this build is capture-only.
-        DumpGeneratorCall(
-            (int32_t)a0,
+        RunScan(
+            h,
             a1,
             a2,
             a3,
@@ -2006,7 +2068,7 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(
     if (f) fclose(f);
 
     WriteLog(
-        "=== JNI_OnLoad fired (v8 dump-only generator capture) ==="
+        "=== JNI_OnLoad fired (v8: gmm_scan.txt config + code dump + skip_fixed) ==="
     );
 
     pthread_t pt;
